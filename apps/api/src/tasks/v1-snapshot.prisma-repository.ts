@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import {
   compareSemver,
@@ -22,20 +26,6 @@ import type {
   V1SnapshotView,
 } from './v1-snapshot.repository';
 import { snapshotBaselinePolicyOf, snapshotDependenciesOf } from './v1-snapshot-step';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function claimScopeKeyOf(userId: string, credentialId: string | null): string {
   return credentialId ? `agent:${credentialId}` : `user:${userId}`;
@@ -634,16 +624,7 @@ export class V1SnapshotPrismaRepository implements V1SnapshotRepository {
   }
 
   async createSnapshot(input: V1CreateSnapshotInput): Promise<V1CreateSnapshotResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runCreate(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(() => this.runCreate(input), isSerializationOrDeadlockConflict);
   }
 
   private async runCreate(input: V1CreateSnapshotInput): Promise<V1CreateSnapshotResult> {

@@ -438,7 +438,7 @@ describe('V1ReadyService.ready', () => {
     const first = candidate({ stepKey: 'alpha', id: '66666666-6666-4666-8666-666666666661' });
     const second = candidate({ stepKey: 'alpha', id: '66666666-6666-4666-8666-666666666662' });
     const third = candidate({ stepKey: 'beta', id: '66666666-6666-4666-8666-666666666663' });
-    const { service } = build(
+    const { service, repository } = build(
       [third, second, first],
       [
         {
@@ -453,15 +453,52 @@ describe('V1ReadyService.ready', () => {
       [],
     );
 
+    const listCandidates = vi.spyOn(repository, 'listCandidates');
     const page1 = await service.ready(human('alice'), P1, { limit: 2 });
     expect(page1.items.map((item) => item.id)).toEqual([first.id, second.id]);
     expect(page1.hasMore).toBe(true);
     expect(page1.nextCursor).not.toBeNull();
+    expect(listCandidates.mock.calls.map(([query]) => query.take)).toEqual([2, 2]);
 
     const page2 = await service.ready(human('alice'), P1, { limit: 2, cursor: page1.nextCursor });
     expect(page2.items.map((item) => item.id)).toEqual([third.id]);
     expect(page2.hasMore).toBe(false);
     expect(page2.nextCursor).toBeNull();
+  });
+
+  it('连续空批次放宽扫描窗口，并从最后返回的就绪任务续页', async () => {
+    const blocked = Array.from({ length: 450 }, () => candidate({ stepKey: 'blocked' }));
+    const ready = ['ready-1', 'ready-2', 'ready-3'].map((id) =>
+      candidate({ id, stepKey: 'ready' }),
+    );
+    const { service, repository } = build(
+      [...blocked, ...ready],
+      [
+        {
+          ...REVISION,
+          steps: [
+            { key: 'blocked', deps: ['gate'] },
+            { key: 'gate', deps: [] },
+            { key: 'ready', deps: [] },
+          ],
+        },
+      ],
+      [],
+    );
+    const listCandidates = vi.spyOn(repository, 'listCandidates');
+
+    const first = await service.ready(human('alice'), P1, { limit: 2 });
+    expect(listCandidates.mock.calls.map(([query]) => query.take)).toEqual([
+      2, 4, 8, 16, 32, 64, 128, 200,
+    ]);
+    expect(first.items.map(({ id }) => id)).toEqual(['ready-1', 'ready-2']);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).not.toBeNull();
+
+    const second = await service.ready(human('alice'), P1, { limit: 2, cursor: first.nextCursor });
+    expect(second.items.map(({ id }) => id)).toEqual(['ready-3']);
+    expect(second.hasMore).toBe(false);
+    expect(second.nextCursor).toBeNull();
   });
 
   it('非法 cursor 返回 400 INVALID_REQUEST', async () => {

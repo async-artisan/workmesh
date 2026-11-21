@@ -124,6 +124,14 @@ export async function attachDependencyImpact(
       : [];
     const byRevision = new Map(revisions.map((revision) => [revision.id, revision.definition]));
     const byTask = new Map(tasks.map((task) => [task.id, task]));
+    const tasksByInstance = new Map<string, (typeof tasks)[number][]>();
+    const taskIdsByRequirement = new Map(requirementIds.map((id) => [id, [] as string[]]));
+    for (const task of tasks) {
+      const nodes = tasksByInstance.get(task.workflowInstanceId);
+      if (nodes) nodes.push(task);
+      else tasksByInstance.set(task.workflowInstanceId, [task]);
+      taskIdsByRequirement.get(task.instance.requirementId)?.push(task.id);
+    }
     const byReview = new Map(reviews.map((review) => [review.id, review]));
     // The review digest alone does not establish that its immutable subject is still current.
     const setIds = [
@@ -157,10 +165,10 @@ export async function attachDependencyImpact(
     const bySet = new Map(sets.map((set) => [set.id, set]));
     const bySnapshot = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]));
     const count = (ids: string[], simulate: boolean, includeRoots = false) => {
-      if (ids.some((id) => !byTask.has(id))) return null;
       const groups = new Map<string, string[]>();
       for (const id of new Set(ids)) {
-        const task = byTask.get(id)!;
+        const task = byTask.get(id);
+        if (!task) return null;
         if (
           task.instance.retiredAt ||
           task.instance.projectId !== projectId ||
@@ -168,12 +176,14 @@ export async function attachDependencyImpact(
           task.instance.requirement.workStatus === 'CANCELLED'
         )
           continue;
-        groups.set(task.workflowInstanceId, [...(groups.get(task.workflowInstanceId) ?? []), id]);
+        const group = groups.get(task.workflowInstanceId);
+        if (group) group.push(id);
+        else groups.set(task.workflowInstanceId, [id]);
       }
       let blocking = 0;
       let readyAfterAction = 0;
       for (const [instanceId, group] of groups) {
-        const nodes = tasks.filter((task) => task.workflowInstanceId === instanceId);
+        const nodes = tasksByInstance.get(instanceId)!;
         const instance = nodes[0].instance;
         const result = dependencyCounts(
           byRevision.get(instance.definitionRevisionId ?? ''),
@@ -206,13 +216,7 @@ export async function attachDependencyImpact(
           set(item, { ...unavailableImpact(checkedAt), reason: 'NOT_ACTIONABLE' });
           continue;
         }
-        const counts = count(
-          tasks
-            .filter((task) => task.instance.requirementId === requirementId)
-            .map((task) => task.id),
-          false,
-          true,
-        );
+        const counts = count(taskIdsByRequirement.get(requirementId) ?? [], false, true);
         set(item, {
           status: counts ? 'AVAILABLE' : 'UNAVAILABLE',
           checkedAt,

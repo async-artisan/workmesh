@@ -40,10 +40,16 @@ function build() {
       findMany: async () => [{ taskId: 't1', createdAt: at(5) }],
     },
     reviewRequest: {
-      findMany: async () => [{ id: 'rv1', taskId: 't1' }],
+      findMany: async () => [
+        { id: 'rv1', taskId: 't1' },
+        { id: 'rv2', taskId: 't2' },
+      ],
     },
     reviewDecision: {
-      findMany: async () => [{ reviewRequestId: 'rv1', createdAt: at(3) }],
+      findMany: async () => [
+        { reviewRequestId: 'rv2', createdAt: at(3) },
+        { reviewRequestId: 'rv1', createdAt: at(2) },
+      ],
     },
     changeEvent: { count: async () => 3 },
     changeRecipient: {
@@ -72,15 +78,15 @@ describe('流程度量', () => {
     vi.useRealTimers();
   });
 
-  it('按需求取首次认领/交付/批准的时间差', async () => {
+  it('按需求取首次认领、首次交付和最晚批准的时间差', async () => {
     const { service } = build();
     const metrics = await service.flow({} as never, PROJECT_ID, 30);
 
     expect(metrics.requirements).toEqual({ created: 2, claimed: 1, delivered: 1, approved: 1 });
     expect(metrics.durationsHours.toFirstClaim).toEqual({ samples: 1, p50: 2, p90: 2 });
     expect(metrics.durationsHours.claimToDelivery).toEqual({ samples: 1, p50: 3, p90: 3 });
-    expect(metrics.durationsHours.deliveryToApproval).toEqual({ samples: 1, p50: 2, p90: 2 });
-    expect(metrics.durationsHours.leadTime).toEqual({ samples: 1, p50: 7, p90: 7 });
+    expect(metrics.durationsHours.deliveryToApproval).toEqual({ samples: 1, p50: 3, p90: 3 });
+    expect(metrics.durationsHours.leadTime).toEqual({ samples: 1, p50: 8, p90: 8 });
   });
 
   it('WIP 只统计未完成状态', async () => {

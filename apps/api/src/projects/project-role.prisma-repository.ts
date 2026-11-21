@@ -4,6 +4,10 @@ import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import type { ProjectManagementRole } from '../auth/v1-authorization';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import type {
   ProjectMemberProfile,
   ProjectMemberRecord,
@@ -13,20 +17,6 @@ import type {
   ProjectRoleRecord,
   ProjectRoleRepository,
 } from './project-role.repository';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function assignmentRecordOf(row: {
   id: string;
@@ -101,26 +91,17 @@ export class ProjectRolePrismaRepository implements ProjectRoleRepository {
   }
 
   async assign(input: ProjectRoleChangeInput): Promise<ProjectRoleMutationView> {
-    return this.runWithRetry(() => this.runMutation(input, 'ASSIGN'));
+    return runWithSerializableRetry(
+      () => this.runMutation(input, 'ASSIGN'),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   async revoke(input: ProjectRoleChangeInput): Promise<ProjectRoleMutationView> {
-    return this.runWithRetry(() => this.runMutation(input, 'REVOKE'));
-  }
-
-  private async runWithRetry(
-    run: () => Promise<ProjectRoleMutationView>,
-  ): Promise<ProjectRoleMutationView> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await run();
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runMutation(input, 'REVOKE'),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   /**

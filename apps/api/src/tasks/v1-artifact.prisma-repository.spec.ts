@@ -463,6 +463,19 @@ describe('V1ArtifactPrismaRepository delivery guards', () => {
     expect(f.transaction).toHaveBeenCalledTimes(1);
   });
 
+  it('starts a fresh delivery transaction after a deadlock and checks the task again', async () => {
+    const f = deliveryFixture();
+    f.transaction.mockRejectedValueOnce(new Error('SQLSTATE 40P01'));
+    f.tx.task.findUnique.mockResolvedValueOnce(null);
+
+    await expect(f.artifacts.deliver(f.input)).rejects.toMatchObject({
+      status: 404,
+      message: 'TASK_NOT_FOUND',
+    });
+    expect(f.transaction).toHaveBeenCalledTimes(2);
+    expectNoDeliveryWrites(f.tx);
+  });
+
   it('propagates an idempotency uniqueness conflict without retrying the delivery', async () => {
     const f = deliveryFixture();
     const conflict = Object.assign(new Error('Idempotency key already committed'), {

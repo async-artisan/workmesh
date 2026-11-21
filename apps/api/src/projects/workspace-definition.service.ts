@@ -25,6 +25,7 @@ import {
   type V1OperationRecord,
 } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
+import { runWithSerializableRetry } from '../prisma/serializable-retry';
 import type {
   PublishWorkspaceDefinitionDto,
   SaveWorkspaceDefinitionDraftDto,
@@ -38,11 +39,7 @@ import {
   type WorkspaceDefinitionIssue,
   type WorkspaceDefinitionPayload,
 } from './workspace-definition-validator';
-import {
-  projectVersionConflict,
-  runWithSerializableRetry,
-  type ProjectWriteContext,
-} from './projects.service';
+import { projectVersionConflict, type ProjectWriteContext } from './projects.service';
 
 export const WORKSPACE_DEFINITION_PUBLISH = 'WORKSPACE_DEFINITION_PUBLISH';
 export const WORKSPACE_DEFINITION_TARGET = 'PROJECT_WORKSPACE_DEFINITION';

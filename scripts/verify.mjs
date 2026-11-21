@@ -305,7 +305,8 @@ export async function verify(args = [], dependencies = {}) {
     completedSteps.push(currentStep);
 
     await pnpmStep('format', ['format:check']);
-    for (const task of ['lint', 'type-check', 'test']) {
+    await pnpmStep('eslint', ['lint:eslint']);
+    for (const task of ['type-check', 'test']) {
       await pnpmStep('workspace-' + task, [
         'exec',
         'turbo',
@@ -315,7 +316,6 @@ export async function verify(args = [], dependencies = {}) {
         '--env-mode=loose',
         '--concurrency=1',
       ]);
-      if (task === 'lint') await pnpmStep('eslint', ['lint:eslint']);
     }
     await step('script-guards', ['--test', ...SCRIPT_TESTS]);
     await step('isolated-prisma', [resolve(ROOT, 'scripts/lib/isolated-prisma.mjs')]);

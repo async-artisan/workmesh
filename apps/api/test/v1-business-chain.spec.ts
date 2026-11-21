@@ -198,10 +198,14 @@ const prismaFake = {
       return null;
     },
   },
+  async $queryRaw({ values: [projectId] }: { values: [string] }) {
+    const project = store.projects.get(projectId);
+    return project ? [{ key: project.key, archivedAt: project.archivedAt }] : [];
+  },
   project: {
     async findUnique({ where }: { where: { id: string } }) {
       const project = store.projects.get(where.id);
-      return project ? { key: project.key } : null;
+      return project ? { key: project.key, archivedAt: project.archivedAt } : null;
     },
   },
   projectMember: {

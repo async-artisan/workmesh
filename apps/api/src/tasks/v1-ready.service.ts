@@ -104,6 +104,7 @@ export class V1ReadyService {
 
     const items: V1ReadyTaskView[] = [];
     let scanCursor = cursor;
+    let take = limit;
     let nextCursor: string | null = null;
     let hasMore = false;
 
@@ -115,7 +116,7 @@ export class V1ReadyService {
           roleId,
           ownership,
           after: scanCursor,
-          take: limit,
+          take,
         });
       } catch {
         throw this.readUnavailable();
@@ -141,8 +142,9 @@ export class V1ReadyService {
         items.push(this.toView(candidate, principal, context));
         nextCursor = encodeCursor(scanCursor);
       }
-      if (overflow) break;
-      if (!page.hasMore) break;
+      if (overflow || !page.hasMore) break;
+      // Widen only after an empty readiness batch. Dense queues retain the page-size read budget.
+      take = readyIds.size === 0 ? Math.min(take * 2, MAX_LIMIT) : limit;
     }
 
     if (!hasMore) nextCursor = null;

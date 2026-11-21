@@ -26,6 +26,7 @@ import {
   type V1OperationRecord,
 } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
+import { runWithSerializableRetry } from '../prisma/serializable-retry';
 import { assertProjectWritable } from './project-archive';
 import type {
   ArchiveProjectRepositoryDto,
@@ -132,16 +133,7 @@ type RepositoryRow = {
   locators?: Array<{ id: string; canonicalLocator: string; source: string; declaredAt: Date }>;
 };
 
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
 const SERIALIZABLE = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable };
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === 'P2034') return true;
-  const message = (error as Error | null)?.message ?? '';
-  return message.includes('40001') || message.includes('could not serialize');
-}
 
 export function projectVersionConflict(
   expectedVersion: number,
@@ -153,18 +145,6 @@ export function projectVersionConflict(
     { expectedVersion, currentVersion },
     409,
   );
-}
-
-/** 工作区定义/仓库声明/接入码等新写路径共用的可序列化事务重试。 */
-export async function runWithSerializableRetry<T>(run: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await run();
-    } catch (error) {
-      if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-    }
-  }
 }
 
 function projectArchived(projectId: string, archivedAt: Date): WorkmeshError {
@@ -888,7 +868,7 @@ export class ProjectsService {
     });
 
     try {
-      return await this.runWithRetry(() =>
+      return await runWithSerializableRetry(() =>
         this.prisma.$transaction(async (tx) => {
           await this.lockProject(tx, projectId);
           const project = await tx.project.findUnique({
@@ -1037,7 +1017,7 @@ export class ProjectsService {
       payload: { repositoryId },
     });
 
-    return this.runWithRetry(() =>
+    return runWithSerializableRetry(() =>
       this.prisma.$transaction(async (tx) => {
         await this.lockProject(tx, projectId);
         const project = await tx.project.findUnique({
@@ -1212,17 +1192,6 @@ export class ProjectsService {
         details: input.details as Prisma.InputJsonValue,
       },
     });
-  }
-
-  private async runWithRetry<T>(run: () => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await run();
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-      }
-    }
   }
 
   /**

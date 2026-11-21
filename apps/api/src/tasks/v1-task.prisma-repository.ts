@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError, workflowStepDisplayNameOf } from '@workmesh/shared';
 import { PrismaClient as V1PrismaClient } from '../../../node_modules/.prisma/workmesh-v1-client';
@@ -17,20 +21,7 @@ import {
   type V1TaskSnapshot,
 } from './v1-task.repository';
 
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
 const WORK_STATUSES = new Set(['ACTIVE', 'BLOCKED', 'PAUSED', 'CANCELLED']);
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function claimScopeKeyOf(userId: string, credentialId: string | null): string {
   return credentialId ? `agent:${credentialId}` : `user:${userId}`;
@@ -97,42 +88,21 @@ export class V1TaskPrismaRepository implements V1TaskRepository {
   }
 
   async claim(input: V1ClaimInput): Promise<V1TaskSnapshot> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runClaim(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(() => this.runClaim(input), isSerializationOrDeadlockConflict);
   }
 
   async release(input: V1ReleaseInput): Promise<V1TaskSnapshot> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runRelease(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runRelease(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   async setWorkStatus(input: V1SetWorkStatusInput): Promise<V1TaskSnapshot> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runSetWorkStatus(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runSetWorkStatus(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   private async runClaim(input: V1ClaimInput): Promise<V1TaskSnapshot> {

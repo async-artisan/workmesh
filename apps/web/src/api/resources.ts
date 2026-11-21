@@ -1525,7 +1525,8 @@ export interface ActivityItem {
 }
 
 export const activityApi = {
-  list: (limit = 30) => apiRequest<{ items: ActivityItem[] }>(`/activity?limit=${limit}`),
+  list: (limit = 30, signal?: AbortSignal) =>
+    apiRequest<{ items: ActivityItem[] }>(`/activity?limit=${limit}`, { signal }),
 };
 
 export const notificationApi = {
@@ -1538,8 +1539,10 @@ export const notificationApi = {
 };
 
 export const workbenchApi = {
-  get: (projectId?: string | null) =>
-    apiRequest<WorkbenchSnapshot>(`/workbench${projectId ? `?projectId=${enc(projectId)}` : ''}`),
+  get: (projectId?: string | null, signal?: AbortSignal) =>
+    apiRequest<WorkbenchSnapshot>(`/workbench${projectId ? `?projectId=${enc(projectId)}` : ''}`, {
+      signal,
+    }),
 };
 
 export const aclApi = {

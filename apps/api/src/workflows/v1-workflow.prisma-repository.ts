@@ -5,6 +5,10 @@ import { workflowStepDisplayNameOf } from '@workmesh/shared';
 import type { WorkflowCompiledRules } from '@workmesh/shared';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import type {
   V1CreateInstanceInput,
   V1CreateInstanceResult,
@@ -18,20 +22,6 @@ import type {
   V1WorkflowRevisionView,
   V1WorkflowRole,
 } from './v1-workflow.repository';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function encodeCursor(value: string): string {
   return Buffer.from(JSON.stringify({ k: value }), 'utf8').toString('base64url');
@@ -260,16 +250,10 @@ export class V1WorkflowPrismaRepository implements V1WorkflowRepository {
   }
 
   async publishDefinition(input: V1PublishDefinitionInput): Promise<V1PublishDefinitionResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runPublish(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runPublish(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   private async runPublish(input: V1PublishDefinitionInput): Promise<V1PublishDefinitionResult> {
@@ -436,16 +420,10 @@ export class V1WorkflowPrismaRepository implements V1WorkflowRepository {
   }
 
   async createInstance(input: V1CreateInstanceInput): Promise<V1CreateInstanceResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runCreateInstance(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runCreateInstance(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   private async runCreateInstance(input: V1CreateInstanceInput): Promise<V1CreateInstanceResult> {

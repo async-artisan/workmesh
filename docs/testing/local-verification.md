@@ -36,7 +36,7 @@ pnpm verify -- --apply-migrations
 
 ## 检查范围与结果
 
-完整入口依次执行格式、无缓存 lint/类型/单元测试、脚本防护回归、隔离 Prisma、运行时契约、隔离数据库集成及迁移漂移、无缓存构建、shared/CLI/Web bundle 证据校验、真实 Chromium 流程、使用夹具 API 的 UI review，以及 API 完整覆盖率。任何步骤失败都会非零退出；没有跳过数据库、浏览器或覆盖率的成功模式。`pnpm verify --help` 只显示帮助，不运行门禁。Bash 的 `scripts/verify.sh` 仅转发到同一个 Node 入口。
+完整入口依次执行格式、仓库 ESLint、无缓存工作区类型检查和单元测试、脚本防护回归、隔离 Prisma、运行时契约、隔离数据库集成及迁移漂移、无缓存构建、shared/CLI/Web bundle 证据校验、真实 Chromium 流程、使用夹具 API 的 UI review，以及 API 完整覆盖率。任何步骤失败都会非零退出；没有跳过数据库、浏览器或覆盖率的成功模式。`pnpm verify --help` 只显示帮助，不运行门禁。Bash 的 `scripts/verify.sh` 仅转发到同一个 Node 入口。
 
 浏览器测试需要空闲 loopback 端口 55442、55443；UI review 默认使用 55444，可通过 `WORKMESH_UI_REVIEW_PORT` 指定另一个有效端口。UI review 使用 `--strictPort` 且不复用已存在服务；端口被占用时会失败，入口不会停止你的开发服务。
 

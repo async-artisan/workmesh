@@ -3,6 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError, type RolePackageManifest } from '@workmesh/shared';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import type {
   V1RegisterRolePackageInput,
   V1RegisterRolePackageResult,
@@ -11,20 +15,6 @@ import type {
   V1RolePackageRepository,
   V1RolePackageResourceView,
 } from './v1-role-package.repository';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function encodeCursor(packageId: string, version: string): string {
   return Buffer.from(JSON.stringify({ p: packageId, v: version }), 'utf8').toString('base64url');
@@ -174,16 +164,10 @@ export class V1RolePackagePrismaRepository implements V1RolePackageRepository {
   }
 
   async register(input: V1RegisterRolePackageInput): Promise<V1RegisterRolePackageResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runRegister(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runRegister(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   private async runRegister(

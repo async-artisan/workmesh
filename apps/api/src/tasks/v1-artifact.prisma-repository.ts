@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import { randomUUID } from 'node:crypto';
@@ -27,20 +31,6 @@ import {
 } from './v1-artifact.repository';
 import type { V1TaskSnapshot } from './v1-task.repository';
 import { readCodeEvidenceDiagnostics } from './v1-code-evidence-diagnostics.reader';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function claimScopeKeyOf(userId: string, credentialId: string | null): string {
   return credentialId ? `agent:${credentialId}` : `user:${userId}`;
@@ -181,16 +171,10 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
   }
 
   async deliver(input: V1DeliverInput): Promise<V1DeliverResultRow> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runDeliver(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runDeliver(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   private async runDeliver(input: V1DeliverInput): Promise<V1DeliverResultRow> {

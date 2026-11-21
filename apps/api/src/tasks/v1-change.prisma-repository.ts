@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import type { V1OperationRecord } from '../common/v1-idempotency';
@@ -17,20 +21,6 @@ import {
   type V1RecordChangeInput,
   type V1RecordChangeResult,
 } from './v1-change.repository';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
 
 function toRecipientSnapshot(row: {
   id: string;
@@ -81,10 +71,9 @@ export class V1ChangePrismaRepository implements V1ChangeRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   async recordChange(input: V1RecordChangeInput): Promise<V1RecordChangeResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.prisma.$transaction(
+    return runWithSerializableRetry(
+      () =>
+        this.prisma.$transaction(
           async (tx) => {
             const project = await tx.project.findUnique({ where: { id: input.projectId } });
             if (!project)
@@ -146,13 +135,9 @@ export class V1ChangePrismaRepository implements V1ChangeRepository {
             } satisfies V1RecordChangeResult;
           },
           { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-        );
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+        ),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   async findEvent(id: string): Promise<V1ChangeEventWithRecipients | null> {
@@ -171,10 +156,9 @@ export class V1ChangePrismaRepository implements V1ChangeRepository {
   }
 
   async ack(input: V1AckInput): Promise<V1AckResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.prisma.$transaction(
+    return runWithSerializableRetry(
+      () =>
+        this.prisma.$transaction(
           async (tx) => {
             const recipient = await tx.changeRecipient.findUnique({ where: { id: input.id } });
             if (!recipient)
@@ -300,13 +284,9 @@ export class V1ChangePrismaRepository implements V1ChangeRepository {
             } satisfies V1AckResult;
           },
           { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-        );
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+        ),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   async listRecipients(query: V1ChangeListQuery): Promise<V1ChangeListResult> {

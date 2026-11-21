@@ -19,7 +19,8 @@ import {
 } from '../common/v1-idempotency';
 import { RateLimiter } from '../common/rate-limit';
 import { PrismaService } from '../prisma/prisma.service';
-import { runWithSerializableRetry, type ProjectWriteContext } from './projects.service';
+import { runWithSerializableRetry } from '../prisma/serializable-retry';
+import type { ProjectWriteContext } from './projects.service';
 import type { CreateWorkspaceEnrollmentDto } from './workspace-enrollment.dto';
 
 export const WORKSPACE_ENROLLMENT_ISSUE = 'WORKSPACE_ENROLLMENT_ISSUE';

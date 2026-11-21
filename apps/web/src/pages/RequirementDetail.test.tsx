@@ -134,6 +134,13 @@ function renderDetail(path: string, navigation?: ReactNode) {
   );
 }
 
+async function expectBackendTaskStatusUnknown(reason: RegExp) {
+  const row = await screen.findByRole('group', { name: '后端实现 状态待确认' });
+  expect(await within(row).findByText(reason)).toBeVisible();
+  expect(within(screen.getByLabelText('当前阶段执行信息')).getByText(reason)).toBeVisible();
+  expect(screen.queryByText('前置任务已完成')).not.toBeInTheDocument();
+}
+
 describe('RequirementDetail（需求详情读模型）', () => {
   it('未打开 PRD 时只读当前需求概要，用服务端总数更新页签，失败不冒充零', async () => {
     let resolve!: (reply: StubReply) => void;
@@ -155,7 +162,7 @@ describe('RequirementDetail（需求详情读模型）', () => {
       return base(url, init);
     });
     renderDetail('/requirements/DEMO-001');
-    const prd = await screen.findByRole('tab', { name: 'PRD—' });
+    const prd = await screen.findByRole('tab', { name: /^PRD\s*—$/ });
     expect(screen.queryByRole('region', { name: '需求 PRD 文档' })).not.toBeInTheDocument();
     await act(async () =>
       resolve({
@@ -163,7 +170,7 @@ describe('RequirementDetail（需求详情读模型）', () => {
         body: envelope({ items: [], nextCursor: null, total: 107 }),
       }),
     );
-    await waitFor(() => expect(prd).toHaveAccessibleName('PRD107'));
+    await waitFor(() => expect(prd).toHaveAccessibleName(/^PRD\s*107$/));
     expect(summaries).toBe(1);
     expect(
       fetch.mock.calls.some(([url]) => /\/history|\/metadata|\/documents\?/.test(String(url))),
@@ -171,7 +178,7 @@ describe('RequirementDetail（需求详情读模型）', () => {
     fireEvent.click(prd);
     fireEvent.click(screen.getByRole('button', { name: '刷新 PRD 列表' }));
     await screen.findByText(/目录暂不可用/);
-    expect(prd).toHaveAccessibleName('PRD—');
+    await waitFor(() => expect(prd).toHaveAccessibleName(/^PRD\s*—$/));
     expect(screen.queryByText('该需求还没有绑定 PRD 文档。')).not.toBeInTheDocument();
   });
 
@@ -633,9 +640,7 @@ describe('RequirementDetail（需求详情读模型）', () => {
 
     renderDetail('/requirements/DEMO-001?tab=tasks');
 
-    expect((await screen.findAllByText('状态待确认')).length).toBeGreaterThan(0);
-    expect(screen.queryByText('前置任务已完成', { selector: 'em' })).not.toBeInTheDocument();
-    expect(screen.getByText(/服务端没有提供可用的依赖信息/)).toBeInTheDocument();
+    await expectBackendTaskStatusUnknown(/服务端没有提供可用的依赖信息/);
   });
 
   it('流程未初始化时，普通成员看到管理员与下一步，而不是空按钮', async () => {
@@ -877,11 +882,7 @@ describe('RequirementDetail（返修：依赖完整性 / workStatus / 初始化�
 
     renderDetail('/requirements/DEMO-001?tab=tasks');
 
-    expect((await screen.findAllByText('状态待确认')).length).toBeGreaterThan(0);
-    expect(screen.getByText(/无法识别的依赖步骤/)).toBeInTheDocument();
-    expect(
-      screen.queryByText('前置任务已完成', { selector: '.status-tag' }),
-    ).not.toBeInTheDocument();
+    await expectBackendTaskStatusUnknown(/无法识别的依赖步骤/);
   });
 
   it('定义缺少目标步骤：显示状态待确认，不显示前置任务已完成', async () => {
@@ -898,11 +899,7 @@ describe('RequirementDetail（返修：依赖完整性 / workStatus / 初始化�
 
     renderDetail('/requirements/DEMO-001?tab=tasks');
 
-    expect((await screen.findAllByText('状态待确认')).length).toBeGreaterThan(0);
-    expect(screen.getByText(/找不到该任务的步骤/)).toBeInTheDocument();
-    expect(
-      screen.queryByText('前置任务已完成', { selector: '.status-tag' }),
-    ).not.toBeInTheDocument();
+    await expectBackendTaskStatusUnknown(/找不到该任务的步骤/);
   });
 
   it('OPEN 任务缺少 workStatus：显示状态待确认，不显示前置任务已完成', async () => {
@@ -918,11 +915,7 @@ describe('RequirementDetail（返修：依赖完整性 / workStatus / 初始化�
 
     renderDetail('/requirements/DEMO-001?tab=tasks');
 
-    expect((await screen.findAllByText('状态待确认')).length).toBeGreaterThan(0);
-    expect(screen.getByText(/缺少工作状态/)).toBeInTheDocument();
-    expect(
-      screen.queryByText('前置任务已完成', { selector: '.status-tag' }),
-    ).not.toBeInTheDocument();
+    await expectBackendTaskStatusUnknown(/缺少工作状态/);
   });
 
   it('成员读取失败：明确显示权限上下文失败 + 重试，不冒充普通成员无权限', async () => {
@@ -1299,7 +1292,7 @@ describe('RequirementDetail（首屏折叠 / 本地头像 / 任务去重）', ()
     const summary = screen.getByLabelText('当前阶段执行信息');
     expect(within(summary).getByText('发布上线')).toBeInTheDocument();
     expect(within(summary).getByText('release@example.com')).toBeInTheDocument();
-    expect(within(summary).getByText('全部任务已完成，无待处理阻塞')).toBeInTheDocument();
+    expect(within(summary).getByText(/^全部任务已完成，无待处理阻塞。?$/)).toBeInTheDocument();
     expect(within(summary).queryByText('需求发现')).not.toBeInTheDocument();
     expect(within(summary).queryByText('状态待确认')).not.toBeInTheDocument();
     expect(screen.queryByText('等待 Agent 交付或下一次评审触发。')).not.toBeInTheDocument();

@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import {
   Prisma,
   type PrismaClient as V1PrismaClient,
 } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
+import { isUuidShaped } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
 import { searchExcerptOf } from './v1-knowledge-base-policy';
 import type {
@@ -185,10 +187,20 @@ function decodeListCursor(
   }
 }
 
+function searchCursorKey(knowledgeBaseId: string, q: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify([knowledgeBaseId, q]))
+    .digest('hex');
+}
+
 function encodeSearchCursor(documentId: string, knowledgeBaseId: string, q: string): string {
   return Buffer.from(
-    JSON.stringify({ v: 1, k: 'kb-search', i: documentId, kb: knowledgeBaseId, q }),
-    'utf8',
+    JSON.stringify({
+      v: 2,
+      k: 'kb-search',
+      i: documentId,
+      key: searchCursorKey(knowledgeBaseId, q),
+    }),
   ).toString('base64url');
 }
 
@@ -200,14 +212,13 @@ function decodeSearchCursor(cursor: string, knowledgeBaseId: string, q: string):
       i?: unknown;
       kb?: unknown;
       q?: unknown;
+      key?: unknown;
     };
-    if (
-      parsed.v !== 1 ||
-      parsed.k !== 'kb-search' ||
-      typeof parsed.i !== 'string' ||
-      parsed.kb !== knowledgeBaseId ||
-      parsed.q !== q
-    )
+    const matchesQuery =
+      parsed.v === 1
+        ? parsed.kb === knowledgeBaseId && parsed.q === q
+        : parsed.v === 2 && parsed.key === searchCursorKey(knowledgeBaseId, q);
+    if (parsed.k !== 'kb-search' || typeof parsed.i !== 'string' || !matchesQuery)
       throw cursorError();
     return parsed.i;
   } catch (error) {
@@ -564,9 +575,17 @@ export class V1KnowledgeBasePrismaRepository implements V1KnowledgeBaseRepositor
     hasMore: boolean;
     truncated: boolean;
   }> {
-    let afterId = input.cursor
-      ? decodeSearchCursor(input.cursor, input.knowledgeBaseId, input.q)
-      : null;
+    const { knowledgeBaseId } = input;
+    let afterId = input.cursor ? decodeSearchCursor(input.cursor, knowledgeBaseId, input.q) : null;
+    // Prisma accepts UUID spellings that PostgreSQL's cast treats differently.
+    if (!isUuidShaped(knowledgeBaseId) || (afterId && !isUuidShaped(afterId))) {
+      await this.prisma.knowledgeDocument.findFirst({
+        where: { knowledgeBaseId, ...(afterId ? { id: { gt: afterId } } : {}) },
+        select: { id: true },
+      });
+      afterId = afterId?.replace(/^urn:uuid:/, '') ?? null;
+    }
+    const queryKnowledgeBaseId = knowledgeBaseId.replace(/^urn:uuid:/, '');
     let lastIncludedId: string | null = null;
     const items: V1KnowledgeBaseSearchItem[] = [];
     let scanned = 0;
@@ -574,17 +593,30 @@ export class V1KnowledgeBasePrismaRepository implements V1KnowledgeBaseRepositor
     let truncated = false;
 
     for (;;) {
-      const rows = await this.prisma.knowledgeDocument.findMany({
-        where: {
-          knowledgeBaseId: input.knowledgeBaseId,
-          archivedAt: null,
-          currentPublishedRevisionId: { not: null },
-          ...(afterId ? { id: { gt: afterId } } : {}),
-        },
-        orderBy: { id: 'asc' },
-        take: SEARCH_BATCH + 1,
-        select: { id: true, kind: true, currentPublishedRevisionId: true },
-      });
+      const boundary = afterId ? Prisma.sql`AND "id" > ${afterId}::uuid` : Prisma.empty;
+      const rows = await this.prisma.$queryRaw<
+        Array<{
+          id: string;
+          kind: string;
+          revisionId: string | null;
+          title: string | null;
+          sha256: string | null;
+          bodyBytes: Uint8Array | null;
+        }>
+      >(Prisma.sql`
+        SELECT d."id", d."kind", r."id" AS "revisionId", r."title", r."sha256", r."bodyBytes"
+        FROM (
+          SELECT "id", "kind", "currentPublishedRevisionId", row_number() OVER (ORDER BY "id") AS "scanPosition"
+          FROM "workmesh_v1"."KnowledgeDocument"
+          WHERE "knowledgeBaseId" = ${queryKnowledgeBaseId}::uuid
+            AND "archivedAt" IS NULL AND "currentPublishedRevisionId" IS NOT NULL ${boundary}
+          ORDER BY "id" LIMIT ${SEARCH_BATCH + 1}
+        ) d
+        LEFT JOIN "workmesh_v1"."DocumentRevision" r
+          ON d."scanPosition" <= ${SEARCH_BATCH}
+          AND r."id" = d."currentPublishedRevisionId" AND r."documentId" = d."id"
+        ORDER BY d."id"
+      `);
       const page = rows.slice(0, SEARCH_BATCH);
       const more = rows.length > SEARCH_BATCH;
       if (page.length === 0) {
@@ -592,37 +624,29 @@ export class V1KnowledgeBasePrismaRepository implements V1KnowledgeBaseRepositor
         break;
       }
 
-      const revisionIds = page
-        .map((row) => row.currentPublishedRevisionId)
-        .filter((id): id is string => typeof id === 'string');
-      const revisions = revisionIds.length
-        ? await this.prisma.documentRevision.findMany({
-            where: { id: { in: revisionIds } },
-            select: { id: true, documentId: true, title: true, sha256: true, bodyBytes: true },
-          })
-        : [];
-      const revisionsById = new Map(revisions.map((revision) => [revision.id, revision]));
-
       for (const row of page) {
         afterId = row.id;
         scanned += 1;
-        const revision = row.currentPublishedRevisionId
-          ? revisionsById.get(row.currentPublishedRevisionId)
-          : null;
-        if (!revision || revision.documentId !== row.id) continue;
-        const excerpt = searchExcerptOf(revision.title, revision.bodyBytes, input.q);
+        if (
+          row.revisionId === null ||
+          row.title === null ||
+          row.sha256 === null ||
+          row.bodyBytes === null
+        )
+          continue;
+        const excerpt = searchExcerptOf(row.title, row.bodyBytes, input.q);
         if (excerpt === null) continue;
         items.push({
           knowledgeBaseId: input.knowledgeBaseId,
           knowledgeBaseName: input.knowledgeBaseName,
           knowledgeBaseKind: input.knowledgeBaseKind,
-          revisionId: revision.id,
-          documentId: revision.documentId,
+          revisionId: row.revisionId,
+          documentId: row.id,
           documentKind: row.kind,
           status: 'PUBLISHED',
-          title: revision.title,
+          title: row.title,
           excerpt,
-          sha256: revision.sha256,
+          sha256: row.sha256,
         });
         if (items.length > input.limit) break;
         lastIncludedId = row.id;

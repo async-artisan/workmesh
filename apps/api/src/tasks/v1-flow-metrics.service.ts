@@ -138,10 +138,15 @@ export class V1FlowMetricsService {
       if (!requirementId) continue;
       if (!firstDelivery.has(requirementId)) firstDelivery.set(requirementId, delivery.createdAt);
     }
+    const requirementByReview = new Map(
+      reviews.map((review) => [
+        review.id,
+        review.taskId ? requirementByTask.get(review.taskId) : null,
+      ]),
+    );
     const lastApproval = new Map<string, Date>();
     for (const decision of decisions) {
-      const review = reviews.find((row) => row.id === decision.reviewRequestId);
-      const requirementId = review?.taskId ? requirementByTask.get(review.taskId) : null;
+      const requirementId = requirementByReview.get(decision.reviewRequestId);
       if (!requirementId) continue;
       lastApproval.set(requirementId, decision.createdAt);
     }

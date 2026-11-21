@@ -190,6 +190,9 @@ test('default verifies every local gate in order and reports external gates unru
     ['test-database-target', 'generate-formal-client'],
     ['generate-formal-client', 'test-database-identity'],
     ['test-database-identity', 'format'],
+    ['format', 'eslint'],
+    ['eslint', 'workspace-type-check'],
+    ['workspace-type-check', 'workspace-test'],
     ['workspace-test', 'script-guards'],
     ['script-guards', 'isolated-prisma'],
     ['contracts', 'api-integration'],
@@ -203,7 +206,13 @@ test('default verifies every local gate in order and reports external gates unru
   assert.deepEqual(state.probes[0].options, { applyMigrations: false });
   const commands = state.calls.filter((call) => call.args);
   for (const call of commands) assert.equal(call.command, process.execPath);
-  for (const call of commands.filter((call) => call.args.includes('turbo'))) {
+  assert.equal(commands.filter((call) => call.args[1] === 'lint:eslint').length, 1);
+  const turboCalls = commands.filter((call) => call.args.includes('turbo'));
+  assert.deepEqual(
+    turboCalls.map((call) => call.args[4]),
+    ['type-check', 'test', 'build'],
+  );
+  for (const call of turboCalls) {
     assert.ok(call.args.includes('--force'));
     assert.ok(call.args.includes('--env-mode=loose'));
   }

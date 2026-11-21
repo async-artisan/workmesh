@@ -74,31 +74,41 @@ export class RequirementsService {
     await this.authorization.resolveProjectContext(principal, projectId, 'write');
     await this.authorization.requireScope(principal, projectId, 'requirement:propose');
 
-    return this.prisma.$transaction(async (tx) => {
-      const project = await tx.project.findUnique({
-        where: { id: projectId },
-        select: { key: true },
-      });
-      if (!project)
-        throw new WorkmeshError(
-          V1_ERROR_CODES.RESOURCE_NOT_FOUND,
-          'PROJECT_NOT_FOUND',
-          { projectId },
-          404,
+    return this.prisma.$transaction(
+      async (tx) => {
+        // 先串行化同项目的编号分配，再在 READ COMMITTED 下读取最新序号。
+        const [project] = await tx.$queryRaw<Array<{ key: string; archivedAt: Date | null }>>(
+          Prisma.sql`SELECT "key", "archivedAt" FROM "workmesh_v1"."Project" WHERE "id" = ${projectId}::uuid FOR NO KEY UPDATE`,
         );
-      const max = await tx.requirement.aggregate({ where: { projectId }, _max: { seq: true } });
-      const seq = (max._max.seq ?? 0) + 1;
-      const row = await tx.requirement.create({
-        data: {
-          projectId,
-          seq,
-          code: `${project.key}-${String(seq).padStart(3, '0')}`,
-          title: dto.title,
-          description: dto.description ?? null,
-        },
-      });
-      return this.viewOf(row);
-    });
+        if (!project)
+          throw new WorkmeshError(
+            V1_ERROR_CODES.RESOURCE_NOT_FOUND,
+            'PROJECT_NOT_FOUND',
+            { projectId },
+            404,
+          );
+        if (project.archivedAt)
+          throw new WorkmeshError(
+            V1_ERROR_CODES.RESOURCE_CONFLICT,
+            'PROJECT_ARCHIVED',
+            { projectId, archivedAt: project.archivedAt.toISOString() },
+            409,
+          );
+        const max = await tx.requirement.aggregate({ where: { projectId }, _max: { seq: true } });
+        const seq = (max._max.seq ?? 0) + 1;
+        const row = await tx.requirement.create({
+          data: {
+            projectId,
+            seq,
+            code: `${project.key}-${String(seq).padStart(3, '0')}`,
+            title: dto.title,
+            description: dto.description ?? null,
+          },
+        });
+        return this.viewOf(row);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   /** 需求编辑只允许标题/描述；版本必须匹配，避免覆盖别人刚改的内容。 */
@@ -275,7 +285,8 @@ export class RequirementsService {
         const displayNameByRevision = new Map(
           workflowRevisions.map((revision) => [revision.id, revision.definition]),
         );
-        const taskIds = tasks.map((task) => task.id);
+        const taskById = new Map(tasks.map((task) => [task.id, task]));
+        const taskIds = [...taskById.keys()];
         const documents = await tx.knowledgeDocument.findMany({
           where: { projectId, requirementId: row.id },
           select: {
@@ -307,22 +318,26 @@ export class RequirementsService {
             },
           },
         });
-        const readableDocumentIds = new Set<string>();
-        const documentAccess = new Map<string, V1KnowledgeAccess>();
-        for (const document of documents) {
+        const accessByKnowledgeBase = new Map<string, V1KnowledgeAccess>();
+        for (const knowledgeBaseId of new Set(
+          documents.map((document) => document.knowledgeBaseId),
+        )) {
           try {
             const access = await this.authorization.resolveKnowledgeAccess(
               principal,
-              document.knowledgeBaseId,
+              knowledgeBaseId,
             );
-            if (access.canRead && access.projectId === projectId && !document.archivedAt) {
-              readableDocumentIds.add(document.id);
-              documentAccess.set(document.id, access);
+            if (access.canRead && access.projectId === projectId) {
+              accessByKnowledgeBase.set(knowledgeBaseId, access);
             }
           } catch (error) {
             if (!(error instanceof WorkmeshError) || error.status !== 404) throw error;
           }
         }
+        const readableDocuments = documents.filter(
+          (document) => !document.archivedAt && accessByKnowledgeBase.has(document.knowledgeBaseId),
+        );
+        const readableDocumentIds = new Set(readableDocuments.map((document) => document.id));
         const [artifacts, allReviews, allChanges, deliveryLinks] = await Promise.all([
           taskIds.length
             ? tx.artifact.findMany({
@@ -412,27 +427,35 @@ export class RequirementsService {
           }),
           readRequirementDeliveryLinks(tx, projectId, taskIds),
         ]);
-        const visibleDocuments = documents.map((document) => ({
-          ...document,
-          revisions: document.revisions.filter((revision) => {
-            const access = documentAccess.get(document.id);
-            if (!access) return false;
-            return (
-              visibleRevisionState(
-                document.currentPublishedRevisionId === revision.id ? 'PUBLISHED' : 'CANDIDATE',
-                {
-                  access,
-                  isAuthor: revision.createdById === principal.userId,
-                  isAssignedReviewer: allReviews.some(
-                    (review) =>
-                      review.documentRevisionId === revision.id &&
-                      review.approvalSlots.some((slot) => slot.requiredUserId === principal.userId),
-                  ),
-                },
-              ) !== null
-            );
-          }),
-        }));
+        const assignedRevisionIds = new Set<string>();
+        for (const review of allReviews) {
+          if (
+            review.documentRevisionId &&
+            review.approvalSlots.some((slot) => slot.requiredUserId === principal.userId)
+          ) {
+            assignedRevisionIds.add(review.documentRevisionId);
+          }
+        }
+        const visibleDocuments = documents.map((document) => {
+          const access = accessByKnowledgeBase.get(document.knowledgeBaseId);
+          const revisions =
+            access && readableDocumentIds.has(document.id)
+              ? document.revisions.filter(
+                  (revision) =>
+                    visibleRevisionState(
+                      document.currentPublishedRevisionId === revision.id
+                        ? 'PUBLISHED'
+                        : 'CANDIDATE',
+                      {
+                        access,
+                        isAuthor: revision.createdById === principal.userId,
+                        isAssignedReviewer: assignedRevisionIds.has(revision.id),
+                      },
+                    ) !== null,
+                )
+              : [];
+          return { ...document, revisions };
+        });
         const visibleRevisionIds = new Set(
           visibleDocuments.flatMap((document) => document.revisions.map((revision) => revision.id)),
         );
@@ -474,10 +497,13 @@ export class RequirementsService {
         );
         const acceptanceKeys = currentPrd ? trustChain.acceptance.map((item) => item.key) : [];
         // Slow aggregation never freezes document grants or project membership.
-        for (const document of documents.filter((item) => readableDocumentIds.has(item.id))) {
+        const readableKnowledgeBaseIds = new Set(
+          readableDocuments.map((document) => document.knowledgeBaseId),
+        );
+        for (const knowledgeBaseId of readableKnowledgeBaseIds) {
           const access = await this.authorization.resolveKnowledgeAccess(
             principal,
-            document.knowledgeBaseId,
+            knowledgeBaseId,
           );
           if (!access.canRead || access.projectId !== projectId)
             throw new WorkmeshError(
@@ -489,17 +515,31 @@ export class RequirementsService {
         }
         await this.authorization.resolveProjectContext(principal, projectId, 'read');
 
+        const artifactCountByTask = new Map<string, number>();
+        for (const artifact of artifacts) {
+          artifactCountByTask.set(
+            artifact.taskId,
+            (artifactCountByTask.get(artifact.taskId) ?? 0) + 1,
+          );
+        }
+        const currentReviewByTask = new Map<string, (typeof reviews)[number]>();
+        for (const review of reviews) {
+          if (!review.taskId || currentReviewByTask.has(review.taskId)) continue;
+          const task = taskById.get(review.taskId);
+          if (
+            task &&
+            review.taskGeneration === task.generation &&
+            review.artifactSetId === task.currentArtifactSetId
+          ) {
+            currentReviewByTask.set(task.id, review);
+          }
+        }
         return {
           requirement: this.viewOf(row),
           /** 当前发布 PRD 的验收 key：流程实例必须把它们分配到具体任务。 */
           acceptanceKeys,
           tasks: tasks.map((task) => {
-            const review = reviews.find(
-              (item) =>
-                item.taskId === task.id &&
-                item.taskGeneration === task.generation &&
-                item.artifactSetId === task.currentArtifactSetId,
-            );
+            const review = currentReviewByTask.get(task.id);
             return {
               id: task.id,
               stepKey: task.stepKey,
@@ -522,7 +562,7 @@ export class RequirementsService {
               currentClaimId: task.currentClaimId,
               currentArtifactSetId: task.currentArtifactSetId,
               instanceId: task.instance.id,
-              artifactCount: artifacts.filter((artifact) => artifact.taskId === task.id).length,
+              artifactCount: artifactCountByTask.get(task.id) ?? 0,
               review: review
                 ? {
                     id: review.id,
@@ -553,16 +593,12 @@ export class RequirementsService {
               review.documentRevision?.title ?? review.task?.stepKey ?? String(review.kind),
             ...(review.task
               ? {
-                  stepDisplayName: tasks.find((task) => task.id === review.taskId)?.instance
-                    .definitionRevisionId
-                    ? workflowStepDisplayNameOf(
-                        displayNameByRevision.get(
-                          tasks.find((task) => task.id === review.taskId)!.instance
-                            .definitionRevisionId!,
-                        ),
-                        review.task.stepKey,
-                      )
-                    : null,
+                  stepDisplayName: workflowStepDisplayNameOf(
+                    displayNameByRevision.get(
+                      taskById.get(review.taskId ?? '')?.instance.definitionRevisionId ?? '',
+                    ),
+                    review.task.stepKey,
+                  ),
                 }
               : {}),
             slots: review.approvalSlots,

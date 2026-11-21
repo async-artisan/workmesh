@@ -126,6 +126,7 @@ function endSession(): void {
  * 成功取 envelope.data；错误按 envelope 解析后抛出，不做自动刷新或自动重试。
  */
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const requestUser = useAuthStore.getState().user;
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -149,6 +150,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   });
 
   const text = await response.text();
+  options.signal?.throwIfAborted();
   let payload: unknown = null;
   if (text) {
     try {
@@ -166,7 +168,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       `请求失败（HTTP ${response.status}）`,
       retryAfterSeconds,
     );
-    if (response.status === 401) endSession();
+    if (response.status === 401 && useAuthStore.getState().user === requestUser) endSession();
     throw error;
   }
 

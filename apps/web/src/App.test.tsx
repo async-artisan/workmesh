@@ -608,7 +608,7 @@ describe('App（cookie WebSession 引导）', () => {
   it('通知加载失败保留审计记录并显示重试，不伪装为空；重试后恢复', async () => {
     let failActivity = false;
     let failTodo = true;
-    stubApi((url) => {
+    const fetchMock = stubApi((url) => {
       const path = pathOf(url);
       if (path === '/api/health') return { status: 200, body: {} };
       if (path === '/api/v1/auth/session')
@@ -666,14 +666,91 @@ describe('App（cookie WebSession 引导）', () => {
     expect(await screen.findByText(/我的待办未能更新/)).toBeInTheDocument();
     failActivity = false;
     failTodo = false;
+    const todoReads = () =>
+      fetchMock.mock.calls.filter(([url]) => pathOf(String(url)) === '/api/v1/workbench');
+    const beforeRetry = todoReads().length;
     fireEvent.click(screen.getByRole('button', { name: '重试活动' }));
     fireEvent.click(screen.getByRole('button', { name: '重试待办' }));
     await waitFor(() => expect(screen.queryByText(/审计活动未能更新/)).not.toBeInTheDocument());
     await waitFor(() => expect(screen.queryByText(/我的待办未能更新/)).not.toBeInTheDocument());
+
+    expect(todoReads()).toHaveLength(beforeRetry + 1);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(bell);
+    expect(todoReads()).toHaveLength(beforeRetry + 1);
+  });
+
+  it('隐藏时停止通知轮询，恢复后只在上次请求完成时开始下一轮计时', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const activityRead = deferredReply();
+    let holdActivity = false;
+    const fetchMock = mockFetch((url) => {
+      switch (pathOf(url)) {
+        case '/api/health':
+          return { status: 200, body: {} };
+        case '/api/v1/auth/session':
+          return { status: 200, body: envelope(authenticatedSession) };
+        case '/api/v1/projects':
+          return { status: 200, body: envelope([]) };
+        case '/api/v1/workbench':
+          return { status: 503, body: { error: { code: 'UNAVAILABLE' } } };
+        case '/api/v1/activity':
+          return holdActivity
+            ? activityRead.promise
+            : { status: 200, body: envelope({ items: [] }) };
+      }
+    });
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/projects']}>
+        <App />
+      </MemoryRouter>,
+    );
+    const reads = (path: string) =>
+      fetchMock.mock.calls.filter(([url]) => pathOf(String(url)) === `/api/v1/${path}`).length;
+    const setHidden = (value: boolean) => {
+      hidden.mockReturnValue(value);
+      act(() => document.dispatchEvent(new Event('visibilitychange')));
+    };
+    try {
+      await screen.findByRole('button', { name: '通知：待办更新失败' });
+      setHidden(true);
+      vi.useFakeTimers();
+      setHidden(false);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      setHidden(true);
+      const initialTodo = reads('workbench');
+      const initialActivity = reads('activity');
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(reads('workbench')).toBe(initialTodo);
+      expect(reads('activity')).toBe(initialActivity);
+
+      holdActivity = true;
+      setHidden(false);
+      expect(reads('workbench')).toBe(initialTodo + 1);
+      expect(reads('activity')).toBe(initialActivity + 1);
+      fireEvent.click(screen.getByRole('button', { name: '通知：待办更新失败' }));
+      expect(reads('activity')).toBe(initialActivity + 1);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(reads('activity')).toBe(initialActivity + 1);
+
+      holdActivity = false;
+      await act(async () => activityRead.resolve({ status: 200, body: envelope({ items: [] }) }));
+      await act(() => vi.advanceTimersByTimeAsync(59_999));
+      expect(reads('activity')).toBe(initialActivity + 1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(reads('activity')).toBe(initialActivity + 2);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+      hidden.mockRestore();
+    }
   });
 
   it('切换账号后同一事件重新显示未读，其他标签页的已读变化同步到当前账号', async () => {
-    stubApi((url) => {
+    const oldActivity = deferredReply();
+    let holdOldActivity = false;
+    let oldActivitySignal: AbortSignal | null | undefined;
+    mockFetch((url, init) => {
       const path = pathOf(url);
       if (path === '/api/health') return { status: 200, body: {} };
       if (path === '/api/v1/auth/session')
@@ -690,7 +767,11 @@ describe('App（cookie WebSession 引导）', () => {
             warnings: [],
           }),
         };
-      if (path === '/api/v1/activity')
+      if (path === '/api/v1/activity') {
+        if (holdOldActivity) {
+          oldActivitySignal = init.signal;
+          return oldActivity.promise;
+        }
         return {
           status: 200,
           body: envelope({
@@ -711,6 +792,7 @@ describe('App（cookie WebSession 引导）', () => {
             ],
           }),
         };
+      }
       return undefined;
     });
     render(
@@ -718,9 +800,13 @@ describe('App（cookie WebSession 引导）', () => {
         <App />
       </MemoryRouter>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: /1 条未读活动/ }));
+    const bell = await screen.findByRole('button', { name: /1 条未读活动/ });
+    holdOldActivity = true;
+    fireEvent.click(bell);
     fireEvent.click(screen.getByRole('button', { name: '将当前活动标为已读' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: /条未读活动/ })).toBeNull());
+    expect(oldActivitySignal?.aborted).toBe(false);
+    holdOldActivity = false;
     act(() =>
       useAuthStore.setState({
         user: { id: 'user-2', email: 'second@example.com' },
@@ -728,6 +814,11 @@ describe('App（cookie WebSession 引导）', () => {
       }),
     );
     expect(await screen.findByRole('button', { name: /1 条未读活动/ })).toBeInTheDocument();
+    expect(oldActivitySignal?.aborted).toBe(true);
+    await act(async () => oldActivity.resolve({ status: 401, body: {} }));
+    expect(
+      screen.getByRole('button', { name: '账号菜单：second@example.com' }),
+    ).toBeInTheDocument();
     expect(localStorage.getItem('workmesh.activity.seen.v2.user-2')).toBeNull();
     act(() => {
       localStorage.setItem('workmesh.activity.seen.v2.user-2', JSON.stringify(['shared-event']));

@@ -29,6 +29,7 @@ import { PageState } from './components/PageState';
 import { ToastHost } from './components/ToastHost';
 import { ProjectContextBoundary } from './components/ProjectContextBoundary';
 import { DeferredNotificationPanel } from './components/DeferredNotificationPanel';
+import { useNotificationPoll } from './hooks/useNotificationPoll';
 import { toast } from './store/toast';
 
 const Login = lazy(() => import('./pages/Login').then((m) => ({ default: m.Login })));
@@ -140,10 +141,8 @@ export function App() {
   const [activitySeenIds, setActivitySeenIds] = useState<Set<string>>(new Set());
   const [activityLoading, setActivityLoading] = useState(false);
   const [activityError, setActivityError] = useState('');
-  const [activityRefresh, setActivityRefresh] = useState(0);
   const [todoLoading, setTodoLoading] = useState(false);
   const [todoError, setTodoError] = useState('');
-  const [todoRefresh, setTodoRefresh] = useState(0);
   /** 只在需要冷却倒计时时按秒更新；不再让整棵 App 每秒重渲染。 */
   const [cooldownNow, setCooldownNow] = useState(() => Date.now());
   const [mailBusy, setMailBusy] = useState(false);
@@ -206,12 +205,13 @@ export function App() {
     };
   }, [isPublicPage, runBootstrap]);
 
-  // 在子页面开始加载前清掉旧账号缓存，避免既泄露旧快照又把子页面的新请求清掉。
-  // 本地已读记录只属于当前账号；旧账号的在途加载由后续 effect 的清理函数失效。
+  // 在子页面开始加载前取消旧账号的快照请求并清空缓存。
   useLayoutEffect(() => {
     invalidateWorkbenchSnapshot();
     setTodoCounts({ signOffs: 0, approvals: 0, changes: 0, readyTasks: 0, total: 0 });
     setRecentActivity([]);
+    setTodoLoading(false);
+    setActivityLoading(false);
     setTodoError('');
     setActivityError('');
     mailRequestRef.current.sequence += 1;
@@ -238,67 +238,38 @@ export function App() {
     [],
   );
 
-  useEffect(() => {
-    if (!user?.id) return;
-    let alive = true;
-    let requestSequence = 0;
-    const load = (force = false) => {
-      const request = ++requestSequence;
-      setTodoLoading(true);
-      getWorkbenchSnapshot(null, { force })
-        .then((value) => {
-          if (!alive || request !== requestSequence) return;
-          setTodoCounts(actionableNotificationCounts(value));
-          setTodoError('');
-        })
-        .catch((caught: unknown) => {
-          if (alive && request === requestSequence)
-            setTodoError(`我的待办未能更新：${formatApiError(caught)}。当前数字可能已过期。`);
-        })
-        .finally(() => {
-          if (alive && request === requestSequence) setTodoLoading(false);
-        });
-    };
-    load(todoRefresh > 0);
-    const timer = window.setInterval(() => load(), 60_000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [user?.id, notificationsOpen, todoRefresh]);
+  const loadTodo = useCallback(async (signal: AbortSignal, force: boolean) => {
+    setTodoLoading(true);
+    try {
+      const value = await getWorkbenchSnapshot(null, { force });
+      if (signal.aborted) return;
+      setTodoCounts(actionableNotificationCounts(value));
+      setTodoError('');
+    } catch (caught) {
+      if (!signal.aborted)
+        setTodoError(`我的待办未能更新：${formatApiError(caught)}。当前数字可能已过期。`);
+    } finally {
+      if (!signal.aborted) setTodoLoading(false);
+    }
+  }, []);
 
-  // 后台刷新与打开面板共享同一条加载路径；失败保留旧活动并明确提示。
-  useEffect(() => {
-    if (!user?.id) return;
-    let alive = true;
-    let requestSequence = 0;
-    const load = () => {
-      const request = ++requestSequence;
-      setActivityLoading(true);
-      activityApi
-        .list(8)
-        .then((page) => {
-          if (!alive || request !== requestSequence) return;
-          setRecentActivity(page.items);
-          setActivityError('');
-        })
-        .catch((caught: unknown) => {
-          if (alive && request === requestSequence)
-            setActivityError(
-              `审计活动未能更新：${formatApiError(caught)}。已加载的记录保留在下方。`,
-            );
-        })
-        .finally(() => {
-          if (alive && request === requestSequence) setActivityLoading(false);
-        });
-    };
-    load();
-    const timer = window.setInterval(load, 60_000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [user?.id, notificationsOpen, activityRefresh]);
+  const loadActivity = useCallback(async (signal: AbortSignal) => {
+    setActivityLoading(true);
+    try {
+      const { items } = await activityApi.list(8, signal);
+      if (signal.aborted) return;
+      setRecentActivity(items);
+      setActivityError('');
+    } catch (caught) {
+      if (!signal.aborted)
+        setActivityError(`审计活动未能更新：${formatApiError(caught)}。已加载的记录保留在下方。`);
+    } finally {
+      if (!signal.aborted) setActivityLoading(false);
+    }
+  }, []);
+
+  const refreshTodo = useNotificationPoll(user?.id, loadTodo);
+  const refreshActivity = useNotificationPoll(user?.id, loadActivity);
 
   const unreadActivity = countUnreadActivity(recentActivity, activitySeenIds);
 
@@ -643,7 +614,13 @@ export function App() {
               aria-expanded={notificationsOpen}
               aria-controls="notifications-panel"
               title={`我的待办 ${todoCounts.total} 件${todoError ? '（未更新）' : ''}${unreadActivity > 0 ? ` · 当前活动 ${unreadActivity} 条未读` : ''}`}
-              onClick={() => setNotificationsOpen((value) => !value)}
+              onClick={() => {
+                setNotificationsOpen(!notificationsOpen);
+                if (!notificationsOpen) {
+                  refreshTodo();
+                  refreshActivity();
+                }
+              }}
             >
               <Bell size={16} />
               {todoCounts.total > 0 && (
@@ -697,8 +674,8 @@ export function App() {
                   activityError={activityError}
                   mailBusy={mailBusy}
                   mailNotice={mailNotice}
-                  onRetryTodo={() => setTodoRefresh((value) => value + 1)}
-                  onRetryActivity={() => setActivityRefresh((value) => value + 1)}
+                  onRetryTodo={() => refreshTodo(true)}
+                  onRetryActivity={refreshActivity}
                   onNavigate={(path) => {
                     setNotificationsOpen(false);
                     navigate(path);

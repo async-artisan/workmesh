@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient } from '../../node_modules/.prisma/workmesh-v1-client';
 import { evaluateSuiteTestDatabase, verifiedTestDatabase } from '../src/common/v1-test-database';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { reopenTasksForBaseline } from '../src/reviews/v1-review-baseline-tasks';
 import { V1ReviewPrismaRepository } from '../src/reviews/v1-review.prisma-repository';
 import type { V1CommitDecisionInput } from '../src/reviews/v1-review.repository';
 import { V1SnapshotPrismaRepository } from '../src/tasks/v1-snapshot.prisma-repository';
@@ -1058,6 +1059,30 @@ suite('PostgreSQL baseline publication invalidation', () => {
     expect(event.recipients.map((row) => row.roleId).sort()).toEqual(
       [f.roleIds.product, f.roleIds.release].sort(),
     );
+  });
+
+  it('rolls back the whole task update and identifies the conflict on a stale version or baseline pointer', async () => {
+    const f = await fixture();
+    const current = await task(f, 'impl');
+    const conflicting = await task(f, 'qa', 'qa', true);
+    const details = { taskId: conflicting.id };
+    await expect(
+      db.$transaction((tx) =>
+        reopenTasksForBaseline(tx, {
+          tasks: [current, { ...conflicting, version: conflicting.version - 1 }],
+        }),
+      ),
+    ).rejects.toMatchObject({ message: 'TASK_VERSION_CONFLICT', details });
+    await expect(
+      db.$transaction((tx) =>
+        reopenTasksForBaseline(tx, {
+          projectId: f.projectId,
+          tasks: [current, { ...conflicting, currentSnapshotId: null }],
+        }),
+      ),
+    ).rejects.toMatchObject({ message: 'TASK_VERSION_CONFLICT', details });
+    expect(await db.task.findUnique({ where: { id: current.id } })).toEqual(current);
+    expect(await db.task.findUnique({ where: { id: conflicting.id } })).toEqual(conflicting);
   });
 
   it('allows one final publication under competing decisions and emits one task generation and event', async () => {

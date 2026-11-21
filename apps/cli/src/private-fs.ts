@@ -10,8 +10,8 @@ const run = promisify(execFile);
  * 凭据文件的“只有本人可读”保证在家用操作系统上要分两条实现：
  * - POSIX（macOS/Linux）：0700 目录 + 0600 文件，读取前校验 mode 位与属主。
  * - Windows：没有 mode 位，等价物是 NTFS DACL —— 断开继承，只授予当前用户。
- * 二者强度对齐：都是「同机其他普通用户不可读」。管理员/root 始终能读，
- * 这一点两个平台没有差别，不是本次引入的新风险。
+ * 二者强度对齐：都是「同机其他普通用户不可读」。管理员、root 和具备备份/还原权限的
+ * 系统进程仍可能访问。
  */
 export const IS_WINDOWS = osPlatform() === 'win32';
 
@@ -139,7 +139,11 @@ export async function writePrivateFile(
 export async function hardenWindowsPath(path: string, isDirectory: boolean): Promise<void> {
   const principal = await currentPrincipal();
   const grant = isDirectory ? `${principal}:(OI)(CI)F` : `${principal}:F`;
-  await icacls([path, '/inheritance:r', '/grant:r', grant], 'Windows 凭据权限设置');
+  // Windows temp directories may carry an explicit SYSTEM grant outside the inherited ACL.
+  await icacls(
+    [path, '/inheritance:r', '/remove:g', '*S-1-5-18', '/grant:r', grant],
+    'Windows 凭据权限设置',
+  );
 }
 
 /**

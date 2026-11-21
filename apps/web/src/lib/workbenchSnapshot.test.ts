@@ -39,17 +39,25 @@ describe('工作台缓存的请求代次', () => {
     expect((await getWorkbenchSnapshot('p1')).counts.total).toBe(2);
     expect(spy).toHaveBeenCalledTimes(2);
   });
-  it('会话或项目缓存失效后，迟到请求不能重新填充缓存', async () => {
+  it('会话缓存失效时取消全部请求，包括已被强制刷新替换的请求', async () => {
     const old = deferred<WorkbenchSnapshot>();
+    const replacement = deferred<WorkbenchSnapshot>();
     const spy = vi
       .spyOn(workbenchApi, 'get')
       .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(replacement.promise)
       .mockResolvedValueOnce(snapshot(3));
     const slow = getWorkbenchSnapshot('p1');
+    const forced = getWorkbenchSnapshot('p1', { force: true });
+    const rejected = [slow, forced].map((request) =>
+      expect(request).rejects.toMatchObject({ name: 'AbortError' }),
+    );
     invalidateWorkbenchSnapshot();
+    for (const [, signal] of spy.mock.calls) expect(signal?.aborted).toBe(true);
     old.resolve(snapshot(1));
-    await slow;
+    replacement.resolve(snapshot(2));
+    await Promise.all(rejected);
     expect((await getWorkbenchSnapshot('p1')).counts.total).toBe(3);
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledTimes(3);
   });
 });

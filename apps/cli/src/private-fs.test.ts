@@ -53,7 +53,7 @@ describe('Windows process identity lookup', () => {
       ['C:\\Windows With Spaces\\System32\\whoami.exe', [], { windowsHide: true }],
       [
         'C:\\Windows With Spaces\\System32\\icacls.exe',
-        [target, '/inheritance:r', '/grant:r', 'DOMAIN\\ALICE:F'],
+        [target, '/inheritance:r', '/remove:g', '*S-1-5-18', '/grant:r', 'DOMAIN\\ALICE:F'],
         { windowsHide: true },
       ],
     ]);
@@ -108,19 +108,21 @@ describe('Windows process identity lookup', () => {
     );
   });
 
-  it('keeps rejecting inherited grants and other users while ignoring integrity labels', async () => {
+  it('keeps rejecting inherited grants, system grants, and other users while ignoring integrity labels', async () => {
     lookup
       .mockResolvedValueOnce({ stdout: 'DOMAIN\\Alice' })
       .mockResolvedValueOnce({
         stdout:
           'G:\\private DOMAIN\\Alice:(F)\r\n  Mandatory Label\\Medium Mandatory Level:(I)(NW)',
       })
-      .mockResolvedValueOnce({ stdout: 'G:\\private DOMAIN\\Alice:(I)(F)' })
-      .mockResolvedValueOnce({ stdout: 'G:\\private DOMAIN\\Bob:(F)' });
+      .mockResolvedValueOnce({ stdout: 'G:\\private NT AUTHORITY\\SYSTEM:(F)' })
+      .mockResolvedValueOnce({ stdout: 'G:\\private DOMAIN\\Bob:(F)' })
+      .mockResolvedValueOnce({ stdout: 'G:\\private DOMAIN\\Alice:(I)(F)' });
     const { verifyWindowsPath } = await import('./private-fs');
     await expect(verifyWindowsPath('G:\\private')).resolves.toBeUndefined();
-    await expect(verifyWindowsPath('G:\\private')).rejects.toThrow('含继承权限');
     await expect(verifyWindowsPath('G:\\private')).rejects.toThrow('对其他主体授予了权限');
+    await expect(verifyWindowsPath('G:\\private')).rejects.toThrow('对其他主体授予了权限');
+    await expect(verifyWindowsPath('G:\\private')).rejects.toThrow('含继承权限');
     expect(
       lookup.mock.calls
         .slice(1)

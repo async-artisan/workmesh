@@ -161,4 +161,33 @@ describe('apiRequest（/api/v1 + cookie + CSRF）', () => {
     expect(onExpired).toHaveBeenCalledTimes(1);
     window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
   });
+
+  it('读取 401 响应体期间取消请求时保留当前会话', async () => {
+    const controller = new AbortController();
+    const user = useAuthStore.getState().user;
+    fetchMock.mockResolvedValueOnce({
+      ...json(401, {}),
+      text: async () => {
+        controller.abort();
+        return '{}';
+      },
+    });
+
+    await expect(apiRequest('/activity', { signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(useAuthStore.getState().user).toBe(user);
+  });
+
+  it('旧账号迟到的 401 不清除已经建立的新会话', async () => {
+    fetchMock.mockResolvedValueOnce(json(401, {}));
+    const pending = apiRequest('/activity');
+    const user = { id: 'new-user', email: 'new@example.com' };
+    useAuthStore.getState().setSession(user);
+    setCsrfToken('new-csrf');
+
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(useAuthStore.getState().user).toBe(user);
+    expect(getCsrfToken()).toBe('new-csrf');
+  });
 });

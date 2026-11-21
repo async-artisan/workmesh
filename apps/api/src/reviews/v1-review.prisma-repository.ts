@@ -1,5 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializationOrDeadlockConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { V1_ERROR_CODES, WorkmeshError, workflowStepDisplayNameOf } from '@workmesh/shared';
@@ -33,6 +37,8 @@ import type {
 } from './v1-review.repository';
 import { collectDownstreamStepKeys } from './v1-review-policy';
 import { assertCodeEvidenceAcceptable, type CodeEvidenceGateTx } from './v1-review-code-evidence';
+import { reopenTasksForBaseline } from './v1-review-baseline-tasks';
+import { REVIEW_SNAPSHOT_INCLUDE, readReviewSnapshot, toSnapshot } from './v1-review-snapshot';
 import {
   documentReviewKindOf,
   encodeReviewCursor,
@@ -42,9 +48,6 @@ import {
   type V1AcceptanceReviewKind,
   type V1AcceptanceSlotBinding,
 } from './v1-review-derivation';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
 
 const PHASE_ORDER = [
   'DISCOVERY',
@@ -72,66 +75,6 @@ function atLeastPhase(current: string, target: Phase): Phase {
   return PHASE_ORDER[Math.max(currentIndex, targetIndex)];
 }
 
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string })?.code;
-  if (code === 'P2034') return true;
-  const message = String((error as Error)?.message ?? '');
-  return (
-    message.includes('40001') ||
-    message.includes('40P01') ||
-    message.includes('could not serialize')
-  );
-}
-
-const REVIEW_SNAPSHOT_INCLUDE = {
-  approvalSlots: true,
-  decisions: {
-    select: {
-      id: true,
-      approvalSlotId: true,
-      decision: true,
-      subjectDigest: true,
-      comment: true,
-      createdByStampId: true,
-      createdAt: true,
-      createdByStamp: { select: { user: { select: { id: true, email: true } } } },
-    },
-  },
-  task: {
-    select: {
-      stepKey: true,
-      role: { select: { id: true, key: true, title: true } },
-      instance: {
-        select: {
-          definitionRevisionId: true,
-          requirement: { select: { id: true, code: true, title: true } },
-        },
-      },
-    },
-  },
-  documentRevision: {
-    select: {
-      id: true,
-      title: true,
-      sha256: true,
-      document: {
-        select: {
-          id: true,
-          projectId: true,
-          knowledgeBaseId: true,
-          requirementId: true,
-          version: true,
-          currentPublishedRevisionId: true,
-        },
-      },
-    },
-  },
-} satisfies Prisma.ReviewRequestInclude;
-
-type ReviewSnapshotRow = Prisma.ReviewRequestGetPayload<{
-  include: typeof REVIEW_SNAPSHOT_INCLUDE;
-}>;
-
 type DerivedReviewSlot = { slotKey: string; requiredUserId: string; requiredRoleId: string | null };
 
 type DerivedReview = {
@@ -144,83 +87,12 @@ type DerivedReview = {
   taskGeneration: number | null;
 };
 
-function toSnapshot(
-  review: ReviewSnapshotRow,
-  requirementById: Map<string, { id: string; code: string; title: string }> = new Map(),
-): V1ReviewSnapshot {
-  const document = review.documentRevision?.document ?? null;
-  const requirement =
-    review.task?.instance.requirement ??
-    (document?.requirementId ? requirementById.get(document.requirementId) : null) ??
-    null;
-  return {
-    id: review.id,
-    projectId: review.projectId,
-    kind: review.kind as V1ReviewSnapshot['kind'],
-    status: review.status as V1ReviewSnapshot['status'],
-    version: review.version,
-    subjectDigest: review.subjectDigest,
-    documentRevisionId: review.documentRevisionId,
-    artifactSetId: review.artifactSetId,
-    taskId: review.taskId,
-    slots: review.approvalSlots.map((slot) => ({
-      id: slot.id,
-      slotKey: slot.slotKey,
-      kind: slot.kind,
-      requiredRoleId: slot.requiredRoleId,
-      requiredUserId: slot.requiredUserId ?? '',
-      sourceSlotBindingId: slot.sourceSlotBindingId,
-    })),
-    decisions: review.decisions.map((decision) => ({
-      id: decision.id,
-      approvalSlotId: decision.approvalSlotId,
-      decision: decision.decision as V1ReviewSnapshot['decisions'][number]['decision'],
-      subjectDigest: decision.subjectDigest,
-      comment: decision.comment,
-      createdById: decision.createdByStampId ?? '',
-      createdAt: decision.createdAt,
-      actor: decision.createdByStamp?.user ?? null,
-    })),
-    requirement,
-    subjectLabel: review.documentRevision?.title ?? review.task?.stepKey ?? null,
-    stepDisplayName: null,
-    role: review.task?.role ?? null,
-    subject:
-      document && review.documentRevision
-        ? {
-            documentId: document.id,
-            knowledgeBaseId: document.knowledgeBaseId,
-            documentVersion: document.version,
-            currentPublishedRevisionId: document.currentPublishedRevisionId,
-            revisionId: review.documentRevision.id,
-            revisionDigest: review.documentRevision.sha256,
-          }
-        : null,
-  };
-}
-
 @Injectable()
 export class V1ReviewPrismaRepository implements V1ReviewRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   async findReview(reviewId: string): Promise<V1ReviewSnapshot | null> {
-    const review = await this.prisma.reviewRequest.findUnique({
-      where: { id: reviewId },
-      include: REVIEW_SNAPSHOT_INCLUDE,
-    });
-    if (!review) return null;
-    const snapshot = toSnapshot(review);
-    if (review.task?.instance.definitionRevisionId) {
-      const revision = await this.prisma.workflowRevision.findFirst({
-        where: { id: review.task.instance.definitionRevisionId, projectId: review.projectId },
-        select: { definition: true },
-      });
-      snapshot.stepDisplayName = workflowStepDisplayNameOf(
-        revision?.definition,
-        review.task.stepKey,
-      );
-    }
-    return snapshot;
+    return readReviewSnapshot(this.prisma, reviewId);
   }
 
   async hasActiveDelegation(slotId: string, userId: string): Promise<boolean> {
@@ -366,16 +238,10 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
   async createReviewRequest(
     input: V1CreateReviewRequestInput,
   ): Promise<V1CreateReviewRequestResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runCreateReviewRequest(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(
+      () => this.runCreateReviewRequest(input),
+      isSerializationOrDeadlockConflict,
+    );
   }
 
   async listReviews(query: V1ReviewListQuery): Promise<V1ReviewListResult> {
@@ -807,16 +673,7 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
   }
 
   async revokeDecision(input: V1RevokeInput): Promise<V1RevokeResult> {
-    let attempt = 0;
-    for (;;) {
-      try {
-        return await this.runRevoke(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(() => this.runRevoke(input), isSerializationOrDeadlockConflict);
   }
 
   private async runRevoke(input: V1RevokeInput): Promise<V1RevokeResult> {
@@ -1107,38 +964,20 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
             where: { id: { in: taskIds } },
             select: { id: true, version: true, workStatus: true, currentClaimId: true },
           });
-          for (const task of tasks) {
-            if (task.currentClaimId) {
-              await tx.taskClaim.updateMany({
-                where: { id: task.currentClaimId, releasedAt: null },
-                data: { releasedAt: input.now, releaseReason: `baseline-invalidated:${review.id}` },
-              });
-            }
-            const updated = await tx.task.updateMany({
-              where: { id: task.id, version: task.version },
-              data: {
-                version: { increment: 1 },
-                generation: { increment: 1 },
-                executionStatus: 'OPEN',
-                ...(task.workStatus === 'PAUSED' || task.workStatus === 'CANCELLED'
-                  ? {}
-                  : { workStatus: 'ACTIVE' as const }),
-                currentClaimId: null,
-                currentSnapshotId: null,
-                currentArtifactSetId: null,
-              },
+          const claimIds = tasks.flatMap((task) =>
+            task.currentClaimId ? [task.currentClaimId] : [],
+          );
+          if (claimIds.length > 0) {
+            await tx.taskClaim.updateMany({
+              where: { id: { in: claimIds }, releasedAt: null },
+              data: { releasedAt: input.now, releaseReason: `baseline-invalidated:${review.id}` },
             });
-            if (updated.count !== 1)
-              throw new WorkmeshError(
-                V1_ERROR_CODES.VERSION_CONFLICT,
-                'TASK_VERSION_CONFLICT',
-                { taskId: task.id },
-                409,
-              );
-
+          }
+          await reopenTasksForBaseline(tx, { tasks });
+          if (tasks.length > 0) {
             // 旧验收不再有效：同任务其它未决验收请求一并失效。
             await tx.reviewRequest.updateMany({
-              where: { status: 'OPEN', taskId: task.id, id: { not: review.id } },
+              where: { status: 'OPEN', taskId: { in: taskIds }, id: { not: review.id } },
               data: { status: 'INVALIDATED', version: { increment: 1 } },
             });
           }
@@ -1194,17 +1033,8 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
   }
 
   async commitDecision(input: V1CommitDecisionInput): Promise<V1CommitDecisionResult> {
-    let attempt = 0;
     // 序列化冲突最多重试三次；版本或业务前提变化返回 409，不把它当序列化冲突自动换意图。
-    for (;;) {
-      try {
-        return await this.runCommit(input);
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-        attempt += 1;
-      }
-    }
+    return runWithSerializableRetry(() => this.runCommit(input), isSerializationOrDeadlockConflict);
   }
 
   private async runCommit(input: V1CommitDecisionInput): Promise<V1CommitDecisionResult> {
@@ -1921,42 +1751,12 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
       .filter((task) => affectedIds.has(task.id))
       .sort((left, right) => left.id.localeCompare(right.id));
     if (affected.length === 0) return [];
-    for (const task of affected) {
-      await tx.taskClaim.updateMany({
-        where: { projectId: input.projectId, taskId: task.id, releasedAt: null },
-        data: { releasedAt: input.now, releaseReason: `baseline-published:${input.publicationId}` },
-      });
-      const updated = await tx.task.updateMany({
-        where: {
-          id: task.id,
-          projectId: input.projectId,
-          version: task.version,
-          generation: task.generation,
-          currentClaimId: task.currentClaimId,
-          currentSnapshotId: task.currentSnapshotId,
-          currentArtifactSetId: task.currentArtifactSetId,
-        },
-        data: {
-          version: { increment: 1 },
-          generation: { increment: 1 },
-          executionStatus: 'OPEN',
-          ...(task.workStatus === 'PAUSED' || task.workStatus === 'CANCELLED'
-            ? {}
-            : { workStatus: 'ACTIVE' as const }),
-          currentClaimId: null,
-          currentSnapshotId: null,
-          currentArtifactSetId: null,
-        },
-      });
-      if (updated.count !== 1)
-        throw new WorkmeshError(
-          V1_ERROR_CODES.VERSION_CONFLICT,
-          'TASK_VERSION_CONFLICT',
-          { taskId: task.id },
-          409,
-        );
-    }
     const taskIds = affected.map((task) => task.id);
+    await tx.taskClaim.updateMany({
+      where: { projectId: input.projectId, taskId: { in: taskIds }, releasedAt: null },
+      data: { releasedAt: input.now, releaseReason: `baseline-published:${input.publicationId}` },
+    });
+    await reopenTasksForBaseline(tx, { tasks: affected, projectId: input.projectId });
     await tx.reviewRequest.updateMany({
       where: {
         projectId: input.projectId,
@@ -2451,31 +2251,14 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
     tx: V1TransactionClient,
     reviewId: string,
   ): Promise<V1ReviewSnapshot> {
-    const review = await tx.reviewRequest.findUnique({
-      where: { id: reviewId },
-      include: REVIEW_SNAPSHOT_INCLUDE,
-    });
-    if (!review)
+    const snapshot = await readReviewSnapshot(tx, reviewId);
+    if (!snapshot)
       throw new WorkmeshError(
         V1_ERROR_CODES.RESOURCE_NOT_FOUND,
         'REVIEW_NOT_FOUND',
         { reviewId },
         404,
       );
-    const snapshot = toSnapshot(review);
-    if (review.task?.instance.definitionRevisionId) {
-      const revision = await tx.workflowRevision.findFirst({
-        where: {
-          id: review.task.instance.definitionRevisionId,
-          projectId: review.projectId,
-        },
-        select: { definition: true },
-      });
-      snapshot.stepDisplayName = workflowStepDisplayNameOf(
-        revision?.definition,
-        review.task.stepKey,
-      );
-    }
     return snapshot;
   }
 }

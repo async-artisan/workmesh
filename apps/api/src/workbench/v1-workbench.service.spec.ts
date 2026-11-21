@@ -562,6 +562,76 @@ describe('V1WorkbenchService', () => {
     expect(result.warnings.join(' ')).toContain('评审摘要加载失败');
   });
 
+  it.each(['subject', 'metadata'])(
+    'keeps project slots until a failed %s batch settles',
+    async (batch) => {
+      const { service, prisma, authorization, reviews, changes, ready } = createHarness();
+      prisma.project.findMany.mockResolvedValue(
+        Array.from({ length: 5 }, (_, index) => ({
+          id: `p${index}`,
+          key: `P${index}`,
+          name: `P${index}`,
+        })),
+      );
+      authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+      reviews.listReviews.mockImplementation(async (_principal, { projectId }) => ({
+        items:
+          projectId === 'p4'
+            ? []
+            : [
+                {
+                  id: 'review',
+                  taskId: 'task',
+                  documentRevisionId: 'doc',
+                  artifactSetId: null,
+                  slots: [],
+                  decisions: [],
+                },
+              ],
+        nextCursor: null,
+      }));
+      changes.listRecipients.mockResolvedValue({ items: [], nextCursor: null });
+      ready.ready.mockResolvedValue({ items: [], nextCursor: null });
+      prisma.approvalSlot.findMany.mockResolvedValue([]);
+      prisma.task.findMany.mockResolvedValue([
+        { id: 'task', roleId: 'role', instance: { definitionRevisionId: 'workflow' } },
+      ]);
+
+      let finishRead!: (rows: []) => void;
+      const pendingRead = new Promise<[]>((resolve) => {
+        finishRead = resolve;
+      });
+      const error = { code: 'READ_TIMEOUT' };
+      const slowRead =
+        batch === 'subject' ? prisma.documentRevision.findMany : prisma.requirement.findMany;
+      slowRead.mockReturnValue(pendingRead);
+      if (batch === 'subject') {
+        prisma.reviewRequest.findMany.mockRejectedValue(error);
+      } else {
+        prisma.reviewRequest.findMany.mockResolvedValue([]);
+        prisma.documentRevision.findMany.mockResolvedValue([
+          { id: 'doc', document: { requirementId: 'req' } },
+        ]);
+        prisma.projectRole.findMany.mockRejectedValue(error);
+      }
+
+      const operation = service.get(principal, null);
+      try {
+        await vi.waitFor(() => expect(slowRead).toHaveBeenCalledTimes(4));
+        expect(reviews.listReviews).toHaveBeenCalledTimes(4);
+        if (batch === 'metadata') expect(prisma.workflowRevision.findMany).toHaveBeenCalledTimes(4);
+      } finally {
+        finishRead([]);
+        await operation;
+      }
+      const result = await operation;
+      expect(reviews.listReviews).toHaveBeenCalledTimes(5);
+      expect(
+        result.coverage.streams.filter((stream) => stream.errorCode === 'READ_TIMEOUT'),
+      ).toHaveLength(4);
+    },
+  );
+
   it('keeps the global overdue cap distinct from per-project completeness and isolates a read error', async () => {
     const { service, prisma, authorization, reviews, changes, ready } = createHarness();
     prisma.project.findMany.mockResolvedValue([

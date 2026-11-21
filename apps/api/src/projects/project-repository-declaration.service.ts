@@ -27,6 +27,10 @@ import {
   type V1OperationRecord,
 } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  isSerializableTransactionConflict,
+  runWithSerializableRetry,
+} from '../prisma/serializable-retry';
 import type { DeclareRepositoryDto } from './dto';
 import type { ProjectWriteContext } from './projects.service';
 
@@ -71,16 +75,7 @@ type LocatorRow = {
   repository: RepositoryRow;
 };
 
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
 const SERIALIZABLE = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable };
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === 'P2034') return true;
-  const message = (error as Error | null)?.message ?? '';
-  return message.includes('40001') || message.includes('could not serialize');
-}
 
 function resourceNotFound(code: string, details: Record<string, unknown>): WorkmeshError {
   return new WorkmeshError(V1_ERROR_CODES.RESOURCE_NOT_FOUND, code, details, 404);
@@ -186,7 +181,7 @@ export class ProjectRepositoryDeclarationService {
       throw error;
     }
     try {
-      return await this.runWithRetry(() =>
+      return await runWithSerializableRetry(() =>
         this.prisma.$transaction(async (tx) => {
           await this.lockProject(tx, projectId);
           const committed = await this.operations.findOperation(
@@ -595,7 +590,8 @@ export class ProjectRepositoryDeclarationService {
     },
   ): Promise<RepositoryDeclarationResult> {
     const code = (error as { code?: string } | null)?.code;
-    if (code !== 'P2002' && !isRetryable(error)) throw error;
+    const serializationConflict = isSerializableTransactionConflict(error);
+    if (code !== 'P2002' && !serializationConflict) throw error;
     const rawTarget = (error as { meta?: { target?: unknown } }).meta?.target;
     const target = Array.isArray(rawTarget) ? rawTarget.join(',') : String(rawTarget ?? '');
 
@@ -611,7 +607,7 @@ export class ProjectRepositoryDeclarationService {
 
     // A uniqueness/serialization loser must complete the same write contract as an
     // ordinary reuse: consume its ticket and persist audit + idempotency in one tx.
-    if (target.includes('canonicalLocator') || isRetryable(error)) {
+    if (target.includes('canonicalLocator') || serializationConflict) {
       return this.prisma.$transaction(async (tx) => {
         await this.lockProject(tx, args.projectId);
         const committed = await this.operations.findOperation(
@@ -705,7 +701,6 @@ export class ProjectRepositoryDeclarationService {
         });
       }, SERIALIZABLE);
     }
-    if (isRetryable(error)) throw error;
     throw new WorkmeshError(
       V1_ERROR_CODES.RESOURCE_CONFLICT,
       'REPOSITORY_DECLARATION_CONFLICT',
@@ -902,16 +897,5 @@ export class ProjectRepositoryDeclarationService {
         details: args.details as Prisma.InputJsonValue,
       },
     });
-  }
-
-  private async runWithRetry<T>(run: () => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await run();
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-      }
-    }
   }
 }

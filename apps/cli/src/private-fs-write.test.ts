@@ -53,7 +53,14 @@ describe('private atomic file replacement', () => {
     );
     expect(lookup).toHaveBeenLastCalledWith(
       'C:\\Windows\\System32\\icacls.exe',
-      ['G:\\project\\workspace.json', '/inheritance:r', '/grant:r', 'DOMAIN\\ALICE:F'],
+      [
+        'G:\\project\\workspace.json',
+        '/inheritance:r',
+        '/remove:g',
+        '*S-1-5-18',
+        '/grant:r',
+        'DOMAIN\\ALICE:F',
+      ],
       { windowsHide: true },
     );
   });

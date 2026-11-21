@@ -23,6 +23,7 @@ import {
   type V1OperationRecord,
 } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
+import { runWithSerializableRetry } from '../prisma/serializable-retry';
 import {
   INVITATION_DEFAULT_TTL_HOURS,
   assertInvitationEmailMatches,
@@ -39,9 +40,6 @@ import {
 export const PROJECT_INVITATION_CREATE = 'PROJECT_INVITATION_CREATE';
 export const PROJECT_INVITATION_REVOKE = 'PROJECT_INVITATION_REVOKE';
 export const PROJECT_INVITATION_TARGET = 'PROJECT_INVITATION';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [25, 100, 100];
 
 export type InvitationRoleView = { id: string; key: string; title: string };
 
@@ -99,13 +97,6 @@ export type JoinInvitationResult = {
   roleIds: string[];
   roleKeys: string[];
 };
-
-function isRetryable(error: unknown): boolean {
-  const code = (error as { code?: string } | null)?.code;
-  if (code === 'P2034') return true;
-  const message = (error as Error | null)?.message ?? '';
-  return message.includes('40001') || message.includes('could not serialize');
-}
 
 function resourceNotFound(message: string, details: Record<string, unknown>): WorkmeshError {
   return new WorkmeshError(V1_ERROR_CODES.RESOURCE_NOT_FOUND, message, details, 404);
@@ -229,7 +220,7 @@ export class InvitationsService {
     const expiresAt = invitationExpiryFrom(context.now, expiresInHours);
     const roleKeys = roles.map((role) => role.key).sort();
 
-    return this.runWithRetry(() =>
+    return runWithSerializableRetry(() =>
       this.prisma.$transaction(
         async (tx) => {
           const bumped = await tx.project.updateMany({
@@ -409,7 +400,7 @@ export class InvitationsService {
       : [];
     const activeRoleIds = roles.map((role) => role.id);
 
-    return this.runWithRetry(() =>
+    return runWithSerializableRetry(() =>
       this.prisma.$transaction(
         async (tx) => {
           const claimed = await tx.projectInvitation.updateMany({
@@ -605,16 +596,5 @@ export class InvitationsService {
         undefined,
         403,
       );
-  }
-
-  private async runWithRetry<T>(run: () => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await run();
-      } catch (error) {
-        if (!isRetryable(error) || attempt >= MAX_RETRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt] ?? 100));
-      }
-    }
   }
 }

@@ -266,52 +266,59 @@ describe('RequirementsService.detail', () => {
     expect(JSON.stringify(result)).not.toContain('secret-');
   });
 
-  it('does not show unassigned candidate review history to a reader with only KB READ', async () => {
-    const { service, prisma, authorization } = createHarness();
-    prisma.requirement.findFirst.mockResolvedValue({
-      id: 'req',
-      projectId: 'p1',
-      generation: 1,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    prisma.task.findMany.mockResolvedValue([]);
-    prisma.knowledgeDocument.findMany.mockResolvedValue([
-      {
-        id: 'doc',
-        knowledgeBaseId: 'kb',
-        kind: 'PRD',
-        archivedAt: null,
-        currentPublishedRevisionId: null,
-        revisions: [
-          { id: 'candidate', createdById: 'someone', title: 'private draft', publications: [] },
-        ],
-      },
-    ]);
-    prisma.reviewRequest.findMany.mockResolvedValue([
-      {
-        id: 'review',
-        documentRevisionId: 'candidate',
-        decisions: [],
-        approvalSlots: [{ id: 'slot', requiredUserId: 'someone' }],
-      },
-    ]);
-    prisma.changeEvent.findMany.mockResolvedValue([]);
-    authorization.resolveKnowledgeAccess.mockResolvedValue({
-      projectId: 'p1',
-      isActiveMember: true,
-      canRead: true,
-      canPropose: false,
-      canPublish: false,
-    });
-    const result = await service.detail(principal, 'p1', 'REQ-1');
-    expect(result.reviews).toEqual([]);
-    expect(result.trustChain.visibility).toBe('PARTIAL');
-    expect(JSON.stringify(result)).not.toContain('private draft');
-    expect(JSON.stringify(result)).not.toContain('candidate');
-  });
+  it.each([false, true])(
+    'applies candidate review visibility for KB READ (assigned: %s)',
+    async (assigned) => {
+      const { service, prisma, authorization } = createHarness();
+      prisma.requirement.findFirst.mockResolvedValue({
+        id: 'req',
+        projectId: 'p1',
+        generation: 1,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      prisma.task.findMany.mockResolvedValue([]);
+      prisma.knowledgeDocument.findMany.mockResolvedValue([
+        {
+          id: 'doc',
+          knowledgeBaseId: 'kb',
+          kind: 'PRD',
+          archivedAt: null,
+          currentPublishedRevisionId: null,
+          revisions: [
+            { id: 'candidate', createdById: 'someone', title: 'private draft', publications: [] },
+          ],
+        },
+      ]);
+      prisma.reviewRequest.findMany.mockResolvedValue([
+        {
+          id: 'review',
+          kind: 'PRD_PUBLICATION',
+          documentRevisionId: 'candidate',
+          createdAt: new Date(),
+          decisions: [],
+          approvalSlots: [{ id: 'slot', requiredUserId: assigned ? principal.userId : 'someone' }],
+        },
+      ]);
+      prisma.changeEvent.findMany.mockResolvedValue([]);
+      authorization.resolveKnowledgeAccess.mockResolvedValue({
+        projectId: 'p1',
+        isActiveMember: true,
+        canRead: true,
+        canPropose: false,
+        canPublish: false,
+      });
+      const result = await service.detail(principal, 'p1', 'REQ-1');
+      expect(result.reviews.map((review) => review.id)).toEqual(assigned ? ['review'] : []);
+      if (!assigned) {
+        expect(result.trustChain.visibility).toBe('PARTIAL');
+        expect(JSON.stringify(result)).not.toContain('private draft');
+        expect(JSON.stringify(result)).not.toContain('candidate');
+      }
+    },
+  );
 
-  it('preserves infrastructure failures and rechecks a document grant after assembling the read model', async () => {
+  it('checks each knowledge base once per phase and rejects a revoked grant', async () => {
     const { service, prisma, authorization } = createHarness();
     prisma.requirement.findFirst.mockResolvedValue({
       id: 'req',
@@ -321,21 +328,33 @@ describe('RequirementsService.detail', () => {
       updatedAt: new Date(),
     });
     prisma.task.findMany.mockResolvedValue([]);
+    const document = {
+      id: 'doc',
+      knowledgeBaseId: 'kb',
+      kind: 'PRD',
+      archivedAt: null,
+      currentPublishedRevisionId: null,
+      revisions: [],
+    };
     prisma.knowledgeDocument.findMany.mockResolvedValue([
-      {
-        id: 'doc',
-        knowledgeBaseId: 'kb',
-        kind: 'PRD',
-        archivedAt: null,
-        currentPublishedRevisionId: null,
-        revisions: [],
-      },
+      document,
+      { ...document, id: 'doc-2' },
+      { ...document, id: 'doc-3', knowledgeBaseId: 'other-kb' },
     ]);
     prisma.reviewRequest.findMany.mockResolvedValue([]);
     prisma.changeEvent.findMany.mockResolvedValue([]);
     authorization.resolveKnowledgeAccess.mockRejectedValueOnce(new Error('database timeout'));
     await expect(service.detail(principal, 'p1', 'REQ-1')).rejects.toThrow('database timeout');
+    authorization.resolveKnowledgeAccess.mockClear();
+    await service.detail(principal, 'p1', 'REQ-1');
+    expect(authorization.resolveKnowledgeAccess.mock.calls.map(([, id]) => id)).toEqual([
+      'kb',
+      'other-kb',
+      'kb',
+      'other-kb',
+    ]);
     authorization.resolveKnowledgeAccess
+      .mockResolvedValueOnce({ projectId: 'p1', canRead: true })
       .mockResolvedValueOnce({ projectId: 'p1', canRead: true })
       .mockResolvedValueOnce({ projectId: 'p1', canRead: false });
     await expect(service.detail(principal, 'p1', 'REQ-1')).rejects.toMatchObject({ status: 404 });
@@ -395,39 +414,43 @@ describe('RequirementsService.detail', () => {
         createdAt: new Date('2026-11-02T00:00:00.000Z'),
       },
     ]);
+    const review = {
+      id: 'review-1',
+      kind: 'TASK_ACCEPTANCE',
+      status: 'OPEN',
+      version: 2,
+      subjectDigest: 'b'.repeat(64),
+      documentRevisionId: null,
+      artifactSetId: 'set-1',
+      taskId: 'task-1',
+      taskGeneration: 1,
+      createdAt: new Date('2026-11-02T00:00:00.000Z'),
+      documentRevision: null,
+      task: { stepKey: 'backend-impl' },
+      approvalSlots: [
+        {
+          id: 'slot-1',
+          slotKey: 'backend',
+          requiredUserId: 'u-2',
+          requiredRoleId: 'role-backend',
+        },
+      ],
+      decisions: [
+        {
+          id: 'dec-1',
+          approvalSlotId: 'slot-1',
+          decision: 'APPROVE',
+          comment: '通过',
+          createdAt: new Date('2026-11-02T01:00:00.000Z'),
+          createdByStamp: { user: { id: 'u-2', email: 'bob@example.com' } },
+        },
+      ],
+    };
     prisma.reviewRequest.findMany.mockResolvedValue([
-      {
-        id: 'review-1',
-        kind: 'TASK_ACCEPTANCE',
-        status: 'OPEN',
-        version: 2,
-        subjectDigest: 'b'.repeat(64),
-        documentRevisionId: null,
-        artifactSetId: 'set-1',
-        taskId: 'task-1',
-        taskGeneration: 1,
-        createdAt: new Date('2026-11-02T00:00:00.000Z'),
-        documentRevision: null,
-        task: { stepKey: 'backend-impl' },
-        approvalSlots: [
-          {
-            id: 'slot-1',
-            slotKey: 'backend',
-            requiredUserId: 'u-2',
-            requiredRoleId: 'role-backend',
-          },
-        ],
-        decisions: [
-          {
-            id: 'dec-1',
-            approvalSlotId: 'slot-1',
-            decision: 'APPROVE',
-            comment: '通过',
-            createdAt: new Date('2026-11-02T01:00:00.000Z'),
-            createdByStamp: { user: { id: 'u-2', email: 'bob@example.com' } },
-          },
-        ],
-      },
+      { ...review, id: 'other-generation', taskGeneration: 2, decisions: [] },
+      { ...review, id: 'other-artifact-set', artifactSetId: 'set-2', decisions: [] },
+      review,
+      { ...review, id: 'older-match', decisions: [] },
     ]);
     prisma.changeEvent.findMany.mockResolvedValue([]);
 
@@ -443,12 +466,12 @@ describe('RequirementsService.detail', () => {
       artifactCount: 1,
       review: { id: 'review-1', status: 'OPEN' },
     });
-    expect(result.reviews[0].subjectLabel).toBe('backend-impl');
-    expect(result.reviews[0].decisions[0].actor).toEqual({
+    expect(result.reviews[2].subjectLabel).toBe('backend-impl');
+    expect(result.reviews[2].decisions[0].actor).toEqual({
       id: 'u-2',
       email: 'bob@example.com',
     });
-    expect(result.counts).toEqual({ tasks: 1, artifacts: 1, reviews: 1, changes: 0 });
+    expect(result.counts).toEqual({ tasks: 1, artifacts: 1, reviews: 4, changes: 0 });
     expect(result.acceptanceKeys).toEqual([]);
   });
 

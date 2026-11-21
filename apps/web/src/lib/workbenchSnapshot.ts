@@ -15,7 +15,7 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<WorkbenchSnapshot>>();
-let generation = 0;
+const activeRequests = new Map<AbortController, string>();
 
 function keyOf(scope?: string | null): string {
   return scope || '__all__';
@@ -32,37 +32,41 @@ export function getWorkbenchSnapshot(
   }
   const existing = inflight.get(key);
   if (existing && !options.force) return existing;
-  const requestGeneration = generation;
+  const controller = new AbortController();
   const request = workbenchApi
-    .get(scope ?? null)
+    .get(scope ?? null, controller.signal)
     .then((value) => {
-      if (generation === requestGeneration && inflight.get(key) === request)
-        cache.set(key, { at: Date.now(), value });
+      controller.signal.throwIfAborted();
+      if (inflight.get(key) === request) cache.set(key, { at: Date.now(), value });
       return value;
     })
     .finally(() => {
+      activeRequests.delete(controller);
       // 只有仍是当前在飞请求时才清理，避免 force 请求把新请求的登记删掉。
       if (inflight.get(key) === request) inflight.delete(key);
     });
+  activeRequests.set(controller, key);
   inflight.set(key, request);
   return request;
 }
 
 /** 会话/项目变化后让缓存失效；不传 scope 时清空全部。 */
 export function invalidateWorkbenchSnapshot(scope?: string | null): void {
-  generation += 1;
-  if (scope === undefined) {
+  const key = scope === undefined ? undefined : keyOf(scope);
+  if (key === undefined) {
     cache.clear();
     inflight.clear();
-    return;
+  } else {
+    cache.delete(key);
+    inflight.delete(key);
   }
-  cache.delete(keyOf(scope));
-  inflight.delete(keyOf(scope));
+  for (const [controller, requestKey] of activeRequests) {
+    if (key === undefined || key === requestKey) {
+      activeRequests.delete(controller);
+      controller.abort();
+    }
+  }
 }
 
 /** 测试隔离：避免模块级缓存跨用例污染。 */
-export function resetWorkbenchSnapshotCacheForTests(): void {
-  generation += 1;
-  cache.clear();
-  inflight.clear();
-}
+export const resetWorkbenchSnapshotCacheForTests = invalidateWorkbenchSnapshot;

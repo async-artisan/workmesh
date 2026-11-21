@@ -128,6 +128,11 @@ function ageSecondsOf(value: Date | string | null | undefined): number | null {
   return Math.max(0, Math.floor((Date.now() - time) / 1000));
 }
 
+function readValue<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+
 /**
  * 工作台只读聚合：一次请求返回“待我签字 / 待知悉变更 / 前置任务已完成”。
  * 权限过滤复用各领域 service；本服务只做跨实体补齐人类可读标签，不写任何事实。
@@ -394,51 +399,57 @@ export class V1WorkbenchService {
       ...new Set(items.flatMap((item) => (item.artifactSetId ? [item.artifactSetId] : []))),
     ];
 
-    const [createdRows, revisions, tasks, artifactSets] = await Promise.all([
-      this.prisma.reviewRequest.findMany({
-        where: { id: { in: reviewIds } },
-        select: { id: true, createdAt: true },
-      }),
-      documentRevisionIds.length
-        ? this.prisma.documentRevision.findMany({
-            where: { id: { in: documentRevisionIds } },
-            select: { id: true, title: true, document: { select: { requirementId: true } } },
-          })
-        : Promise.resolve([]),
-      taskIds.length
-        ? this.prisma.task.findMany({
-            where: { id: { in: taskIds } },
-            select: {
-              id: true,
-              stepKey: true,
-              roleId: true,
-              instance: {
-                select: {
-                  definitionRevisionId: true,
-                  requirement: { select: { code: true, title: true } },
+    // Keep the project's concurrency slot until all reads in the batch have finished.
+    const [createdRowsResult, revisionsResult, tasksResult, artifactSetsResult] =
+      await Promise.allSettled([
+        this.prisma.reviewRequest.findMany({
+          where: { id: { in: reviewIds } },
+          select: { id: true, createdAt: true },
+        }),
+        documentRevisionIds.length
+          ? this.prisma.documentRevision.findMany({
+              where: { id: { in: documentRevisionIds } },
+              select: { id: true, title: true, document: { select: { requirementId: true } } },
+            })
+          : Promise.resolve([]),
+        taskIds.length
+          ? this.prisma.task.findMany({
+              where: { id: { in: taskIds } },
+              select: {
+                id: true,
+                stepKey: true,
+                roleId: true,
+                instance: {
+                  select: {
+                    definitionRevisionId: true,
+                    requirement: { select: { code: true, title: true } },
+                  },
                 },
               },
-            },
-          })
-        : Promise.resolve([]),
-      artifactSetIds.length
-        ? this.prisma.artifactSet.findMany({
-            where: { id: { in: artifactSetIds } },
-            select: {
-              id: true,
-              artifacts: {
-                select: {
-                  id: true,
-                  kind: true,
-                  checks: true,
-                  commitSha: true,
-                  projectRepositoryId: true,
+            })
+          : Promise.resolve([]),
+        artifactSetIds.length
+          ? this.prisma.artifactSet.findMany({
+              where: { id: { in: artifactSetIds } },
+              select: {
+                id: true,
+                artifacts: {
+                  select: {
+                    id: true,
+                    kind: true,
+                    checks: true,
+                    commitSha: true,
+                    projectRepositoryId: true,
+                  },
                 },
               },
-            },
-          })
-        : Promise.resolve([]),
-    ]);
+            })
+          : Promise.resolve([]),
+      ]);
+    const createdRows = readValue(createdRowsResult);
+    const revisions = readValue(revisionsResult);
+    const tasks = readValue(tasksResult);
+    const artifactSets = readValue(artifactSetsResult);
 
     const documentRequirementIds = [
       ...new Set(
@@ -447,31 +458,14 @@ export class V1WorkbenchService {
         ),
       ),
     ];
-    const roles = await this.prisma.projectRole.findMany({
-      where: {
-        id: {
-          in: [
-            ...new Set([
-              ...items.flatMap((item) =>
-                item.slots.flatMap((slot) => (slot.requiredRoleId ? [slot.requiredRoleId] : [])),
-              ),
-              ...tasks.map((task) => task.roleId),
-            ]),
-          ],
-        },
-      },
-      select: { id: true, key: true, title: true },
-    });
-    const documentRequirements = documentRequirementIds.length
-      ? await this.prisma.requirement.findMany({
-          where: { id: { in: documentRequirementIds } },
-          select: { id: true, code: true, title: true },
-        })
-      : [];
-
-    const createdAtById = new Map(createdRows.map((row) => [row.id, row.createdAt]));
-    const documentRevisionById = new Map(revisions.map((revision) => [revision.id, revision]));
-    const taskById = new Map(tasks.map((task) => [task.id, task]));
+    const roleIds = [
+      ...new Set([
+        ...items.flatMap((item) =>
+          item.slots.flatMap((slot) => (slot.requiredRoleId ? [slot.requiredRoleId] : [])),
+        ),
+        ...tasks.map((task) => task.roleId),
+      ]),
+    ];
     const workflowRevisionIds = [
       ...new Set(
         tasks.flatMap((task) =>
@@ -479,12 +473,32 @@ export class V1WorkbenchService {
         ),
       ),
     ];
-    const workflowRevisions = workflowRevisionIds.length
-      ? await this.prisma.workflowRevision.findMany({
-          where: { id: { in: workflowRevisionIds }, projectId: project.id },
-          select: { id: true, definition: true },
-        })
-      : [];
+    const [rolesResult, documentRequirementsResult, workflowRevisionsResult] =
+      await Promise.allSettled([
+        this.prisma.projectRole.findMany({
+          where: { id: { in: roleIds } },
+          select: { id: true, key: true, title: true },
+        }),
+        documentRequirementIds.length
+          ? this.prisma.requirement.findMany({
+              where: { id: { in: documentRequirementIds } },
+              select: { id: true, code: true, title: true },
+            })
+          : Promise.resolve([]),
+        workflowRevisionIds.length
+          ? this.prisma.workflowRevision.findMany({
+              where: { id: { in: workflowRevisionIds }, projectId: project.id },
+              select: { id: true, definition: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+    const roles = readValue(rolesResult);
+    const documentRequirements = readValue(documentRequirementsResult);
+    const workflowRevisions = readValue(workflowRevisionsResult);
+    const createdAtById = new Map(createdRows.map((row) => [row.id, row.createdAt]));
+    const documentRevisionById = new Map(revisions.map((revision) => [revision.id, revision]));
+    const taskById = new Map(tasks.map((task) => [task.id, task]));
     const workflowDefinitionByRevision = new Map(
       workflowRevisions.map((revision) => [revision.id, revision.definition]),
     );

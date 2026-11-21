@@ -17,6 +17,7 @@ COPY packages/config/package.json packages/config/package.json
 COPY packages/role-packages/package.json packages/role-packages/package.json
 COPY packages/shared/package.json packages/shared/package.json
 COPY packages/ui/package.json packages/ui/package.json
+COPY patches/deepmerge@4.3.1.patch patches/deepmerge@4.3.1.patch
 
 RUN pnpm install --frozen-lockfile
 

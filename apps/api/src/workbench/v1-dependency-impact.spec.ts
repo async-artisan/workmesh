@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../prisma/prisma.service';
 import { dependencyCounts, type DependencyTask } from './v1-dependency-impact';
 import { attachDependencyImpact } from './v1-workbench-dependency-impact';
-import type { WorkbenchReviewItem } from './v1-workbench.service';
+import type { WorkbenchReadyTaskItem, WorkbenchReviewItem } from './v1-workbench.service';
 
 const task = (stepKey: string, overrides: Partial<DependencyTask> = {}): DependencyTask => ({
   id: stepKey,
@@ -168,10 +168,36 @@ function reviewHarness(slotCount = 1) {
       { reviews: [item], changes: [], readyTasks: [] },
       authorize,
     );
-  return { run, item, prisma, review, root, authorize };
+  return { run, item, prisma, review, root, downstream, authorize };
 }
 
 describe('workbench graph aggregation', () => {
+  it('isolates a workflow instance with missing graph nodes', async () => {
+    const { prisma, root, downstream, authorize } = reviewHarness();
+    const complete = { ...root, executionStatus: 'OPEN' };
+    const incomplete = { ...complete, id: 'other-root', workflowInstanceId: 'other-instance' };
+    prisma.task.findMany
+      .mockReset()
+      .mockResolvedValueOnce([complete, incomplete])
+      .mockResolvedValueOnce([complete, incomplete, downstream]);
+    const readyTasks = [complete, incomplete].map((node) => ({
+      taskId: node.id,
+      claimEligibility: { canClaim: true },
+    })) as unknown as WorkbenchReadyTaskItem[];
+
+    await attachDependencyImpact(
+      prisma as unknown as PrismaService,
+      'p',
+      { reviews: [], changes: [], readyTasks },
+      authorize,
+    );
+
+    expect(readyTasks).toMatchObject([
+      { dependencyImpact: { status: 'AVAILABLE', blocking: 1, readyAfterAction: 1 } },
+      { dependencyImpact: { status: 'UNAVAILABLE', blocking: null, readyAfterAction: null } },
+    ]);
+  });
+
   it('only counts immediate dependency readiness for the last required slot on the current subject', async () => {
     const last = reviewHarness();
     await last.run();

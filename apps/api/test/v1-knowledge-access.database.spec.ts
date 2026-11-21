@@ -234,11 +234,12 @@ suite('PostgreSQL knowledge access and published search', () => {
 
   it('searches only published, non-archived revisions and binds search cursors', async () => {
     const kb = await create();
+    const longQueries = ['a'.repeat(500), '文'.repeat(500)];
     for (const state of ['published', 'published', 'draft', 'archived']) {
       const document = await db.knowledgeDocument.create({
         data: { projectId, knowledgeBaseId: kb.id, kind: 'KNOWLEDGE' },
       });
-      const bodyBytes = Buffer.from(`searchable ${state} body`);
+      const bodyBytes = Buffer.from(`searchable ${state} body ${longQueries.join(' ')}`);
       const revision = await db.documentRevision.create({
         data: {
           projectId,
@@ -260,7 +261,14 @@ suite('PostgreSQL knowledge access and published search', () => {
         },
       });
     }
-    const input = { knowledgeBaseId: kb.id, q: 'searchable', limit: 1, cursor: null };
+    const input = {
+      knowledgeBaseId: kb.id,
+      knowledgeBaseName: 'Knowledge',
+      knowledgeBaseKind: 'PROJECT',
+      q: 'searchable',
+      limit: 1,
+      cursor: null,
+    };
     const first = await repository.searchKnowledgeBase(input);
     expect(first.items).toHaveLength(1);
     expect(first.hasMore).toBe(true);
@@ -275,6 +283,130 @@ suite('PostgreSQL knowledge access and published search', () => {
       repository.searchKnowledgeBase({ ...input, q: 'changed', cursor: first.nextCursor }),
     ).rejects.toMatchObject({ message: 'CURSOR_INVALID' });
     expect((await repository.searchKnowledgeBase({ ...input, q: 'absent' })).items).toEqual([]);
+
+    const oldCursor = (id: string) =>
+      Buffer.from(JSON.stringify({ v: 1, k: 'kb-search', i: id, kb: kb.id, q: input.q })).toString(
+        'base64url',
+      );
+    const boundary = first.items[0].documentId;
+    for (const id of [boundary, boundary.replaceAll('-', ''), `urn:uuid:${boundary}`]) {
+      expect(await repository.searchKnowledgeBase({ ...input, cursor: oldCursor(id) })).toEqual(
+        second,
+      );
+    }
+    await expect(
+      repository.searchKnowledgeBase({ ...input, cursor: oldCursor('not-a-uuid') }),
+    ).rejects.toMatchObject({ code: 'P2023' });
+
+    for (const q of longQueries) {
+      const start = await repository.searchKnowledgeBase({ ...input, q });
+      expect(start.items.map(({ documentId }) => documentId)).toEqual([first.items[0].documentId]);
+      expect(start.hasMore).toBe(true);
+      expect(start.nextCursor).not.toBeNull();
+      expect(start.nextCursor!.length).toBeLessThanOrEqual(500);
+      const end = await repository.searchKnowledgeBase({ ...input, q, cursor: start.nextCursor });
+      expect(end.items.map(({ documentId }) => documentId)).toEqual([second.items[0].documentId]);
+      expect(end.hasMore).toBe(false);
+    }
+  });
+
+  it('counts unresolved published pointers and preserves Unicode and binary excerpts across the scan boundary', async () => {
+    const kb = await create();
+    const prefix = randomUUID().slice(0, -12);
+    const documentIds = Array.from(
+      { length: 1002 },
+      (_, index) => `${prefix}${index.toString(16).padStart(12, '0')}`,
+    );
+    const unresolvedRevisionId = randomUUID();
+    const revisions = [
+      {
+        id: randomUUID(),
+        documentId: documentIds[999],
+        seq: 1,
+        title: 'Invalid UTF-8 without a matching title',
+        bodyBytes: Buffer.concat([Buffer.from('İ ΟΣ 😀 %_\\'), Buffer.from([0xff])]),
+      },
+      {
+        id: randomUUID(),
+        documentId: documentIds[1000],
+        seq: 1,
+        title: 'Published revision',
+        bodyBytes: Buffer.from('\uFEFF保留原文 İ ΟΣ 😀 %_\\'),
+      },
+      {
+        id: randomUUID(),
+        documentId: documentIds[1000],
+        seq: 2,
+        title: 'Unpublished revision',
+        bodyBytes: Buffer.from('Draft body'),
+      },
+      {
+        id: randomUUID(),
+        documentId: documentIds[1001],
+        seq: 1,
+        title: 'İ ΟΣ 😀 %_\\',
+        bodyBytes: Buffer.from([0xff]),
+      },
+    ];
+    const [invalidBody, published, , binaryWithTitle] = revisions;
+    const currentPointers = new Map([
+      [documentIds[998], published.id], // The revision belongs to a different document.
+      [invalidBody.documentId, invalidBody.id],
+      [published.documentId, published.id],
+      [binaryWithTitle.documentId, binaryWithTitle.id],
+    ]);
+    await db.knowledgeDocument.createMany({
+      data: documentIds.map((id) => ({
+        id,
+        projectId,
+        knowledgeBaseId: kb.id,
+        kind: 'KNOWLEDGE',
+        currentPublishedRevisionId: currentPointers.get(id) ?? unresolvedRevisionId,
+      })),
+    });
+    await db.documentRevision.createMany({
+      data: revisions.map((revision) => ({
+        ...revision,
+        projectId,
+        mimeType: 'text/plain',
+        byteLength: revision.bodyBytes.length,
+        sha256: hash(),
+        createdById: userId,
+      })),
+    });
+    const input = {
+      knowledgeBaseId: kb.id,
+      knowledgeBaseName: kb.name,
+      knowledgeBaseKind: kb.kind,
+      q: 'i\u0307 ος 😀 %_\\',
+      limit: 2,
+      cursor: null,
+    };
+    const first = await repository.searchKnowledgeBase(input);
+    expect(first).toEqual({
+      items: [],
+      hasMore: true,
+      truncated: true,
+      nextCursor: expect.any(String),
+    });
+    const second = await repository.searchKnowledgeBase({ ...input, cursor: first.nextCursor });
+    expect(second).toMatchObject({
+      items: [
+        {
+          documentId: published.documentId,
+          revisionId: published.id,
+          excerpt: '保留原文 İ ΟΣ 😀 %_\\',
+        },
+        {
+          documentId: binaryWithTitle.documentId,
+          revisionId: binaryWithTitle.id,
+          excerpt: binaryWithTitle.title,
+        },
+      ],
+      hasMore: false,
+      truncated: false,
+      nextCursor: null,
+    });
   });
 
   it('refuses revoked project membership and returns absent lookup results safely', async () => {
