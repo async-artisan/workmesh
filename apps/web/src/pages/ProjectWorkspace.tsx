@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Plus, RefreshCw } from 'lucide-react';
 import type { ActionBindingInput } from '../api/auth';
 import { ApiError, formatApiError } from '../api/client';
@@ -103,6 +103,8 @@ function repositoryIdentity(repo: ProjectRepositoryView): RepositoryIdentityText
  */
 export function ProjectWorkspace() {
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const onboarding = params.get('onboarding') === '1';
   const { projectId, project } = useProjectContext();
   const currentUser = useAuthStore((state) => state.user);
   const [repositories, setRepositories] = useState<ProjectRepositoryView[]>([]);
@@ -414,6 +416,40 @@ export function ProjectWorkspace() {
       </header>
 
       {hasCurrentProjectData && notice && <p className="kb-notice">{notice}</p>}
+
+      {onboarding && projectId && hasCurrentProjectData && !currentError && (
+        <section className="table-card" aria-labelledby="workspace-first-task">
+          <div className="card-head">
+            <h3 id="workspace-first-task">接入后领取第一件任务</h3>
+          </div>
+          {configured ? (
+            <p className="page-sub">
+              用下方接入码初始化本地工作区，完成浏览器设备授权；在本机用{' '}
+              <code>workmesh workspace status</code>{' '}
+              核对后，回到本项目领取。这里不显示本机是否已连接。
+            </p>
+          ) : (
+            <p className="page-sub">
+              {canManage
+                ? '下一步：先发布下方的工作区定义，再生成接入码。'
+                : '下一步：请项目负责人或管理员发布工作区定义，发布后即可生成接入码。'}
+            </p>
+          )}
+          <div className="toolbar">
+            {configured && (
+              <button className="primary" type="button" onClick={() => setEnrollmentOpen(true)}>
+                开始本机接入
+              </button>
+            )}
+            <Link
+              className="ghost"
+              to={`/?projectId=${encodeURIComponent(projectId)}${configured ? '&type=ready' : ''}`}
+            >
+              {configured ? '查看本项目我可领取的任务' : '返回本项目待办'}
+            </Link>
+          </div>
+        </section>
+      )}
 
       {projectId && (
         <details

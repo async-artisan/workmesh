@@ -251,6 +251,29 @@ export function RequirementTrustChain({
                         ? '撤回操作人未记录；不推断签字人'
                         : '该事实未独立记录签字人；正式签字见关联决定'}
                   </p>
+                  {event.kind === 'DELIVERY' && event.artifactSetId && event.delivery && (
+                    <details>
+                      <summary>查看交付绑定</summary>
+                      <dl className="task-row-meta">
+                        <dt>工件集</dt>
+                        <dd>
+                          <code>{event.artifactSetId}</code>
+                        </dd>
+                        <dt>快照</dt>
+                        <dd>
+                          <code>{event.delivery.snapshotId}</code>
+                        </dd>
+                        <dt>流程修订</dt>
+                        <dd>
+                          <code>{event.delivery.workflowDefinitionRevisionId}</code>
+                        </dd>
+                        <dt>工件集摘要</dt>
+                        <dd>
+                          <code>{event.delivery.manifestDigest}</code>
+                        </dd>
+                      </dl>
+                    </details>
+                  )}
                   {event.taskId && (
                     <button className="ghost" onClick={() => onTask(event.taskId!)}>
                       定位任务

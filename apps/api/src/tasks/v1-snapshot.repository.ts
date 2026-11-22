@@ -182,6 +182,7 @@ export interface V1SnapshotRepository {
     sha256: string;
     byteLength: number;
     mediaType: string;
+    knowledgeBaseId?: string | null;
   } | null>;
   findTaskState(taskId: string): Promise<V1SnapshotTaskState | null>;
   findRevision(revisionId: string): Promise<V1SnapshotDocumentRef | null>;

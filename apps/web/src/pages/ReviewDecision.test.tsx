@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { PROTOTYPE_MEDIA_TYPE } from '@workmesh/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReviewDecision } from './ReviewDecision';
 import { setCsrfToken } from '../api/client';
@@ -1165,6 +1166,82 @@ describe('ReviewDecision 证据完整性与上下文状态', () => {
     setCsrfToken('csrf-1');
     useAuthStore.getState().setSession({ id: 'u-1', email: 'alice@example.com' });
   });
+
+  it.each([
+    ['CURRENT', true],
+    ['HISTORICAL', true],
+    ['CURRENT', false],
+  ] as const)(
+    'separates prototype byte checks and approval (%s, acceptance initially readable: %s)',
+    async (applicability, initiallyReadable) => {
+      const publishedPrds = vi.fn();
+      const revisionMetadata = vi.fn(() => ({
+        status: 404,
+        body: { error: { code: 'RESOURCE_NOT_FOUND', message: 'REVISION_NOT_FOUND' } },
+      }));
+      let canReadAcceptance = initiallyReadable;
+      mockTaskScenario({
+        publishedPrds,
+        revisionMetadata,
+        artifactSet: () => ({
+          status: 200,
+          body: envelope({
+            id: 'set-task',
+            taskId: 'task-task',
+            taskGeneration: 1,
+            snapshotId: 'snap-task',
+            manifestDigest: 'a'.repeat(64),
+            candidateRevisionIds: [],
+            artifacts: [
+              {
+                id: 'prototype-item',
+                kind: 'DESIGN',
+                storage: 'HOSTED',
+                mediaType: PROTOTYPE_MEDIA_TYPE,
+                sha256: 'b'.repeat(64),
+                byteLength: 300,
+                checks: [],
+              },
+            ],
+            prototype: {
+              artifactId: 'prototype-item',
+              applicability,
+              snapshotId: 'snap-task',
+              prdDocumentId: 'prd-doc-bound',
+              prdRevisionId: 'prd-bound',
+              prdSha256: 'c'.repeat(64),
+              prdAcceptance: canReadAcceptance
+                ? [{ key: 'exact-archive', text: '原型绑定版本的验收口径', verification: 'DEMO' }]
+                : null,
+              prototypeSha256: 'd'.repeat(64),
+              byteLength: 80,
+            },
+          }),
+        }),
+      });
+      renderDecisionPage();
+      const archive = await screen.findByRole('region', { name: '原型验收归档' });
+      expect(archive).toHaveTextContent(
+        applicability === 'CURRENT' ? '已核对结构、摘要' : '不适用于当前',
+      );
+      expect(archive).toHaveTextContent('未运行页面');
+      expect(within(archive).getByRole('button', { name: '下载原型 HTML' })).toBeEnabled();
+      expect(within(archive).queryByText('在新标签打开完整正文')).not.toBeInTheDocument();
+      if (!initiallyReadable) {
+        const retry = await screen.findByRole('button', { name: '重试读取 PRD' });
+        expect(screen.queryByText('原型绑定版本的验收口径')).not.toBeInTheDocument();
+        canReadAcceptance = true;
+        fireEvent.click(retry);
+      }
+      expect(await screen.findByText('原型绑定版本的验收口径')).toBeInTheDocument();
+      expect(publishedPrds).not.toHaveBeenCalled();
+      expect(revisionMetadata).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole('button', { name: '作出决定' }));
+      const next = screen.getByRole('button', { name: /下一步：预览并验证/ });
+      if (applicability === 'HISTORICAL') expect(next).toBeDisabled();
+      else await waitFor(() => expect(next).toBeEnabled());
+    },
+  );
 
   it.each([false, true])(
     '决定摘要保留服务端未解决总数或读取失败；不增设隐含门禁，失败=%s',

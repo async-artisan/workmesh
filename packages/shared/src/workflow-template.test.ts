@@ -295,6 +295,33 @@ describe('standard workflow template', () => {
 });
 
 describe('software delivery template', () => {
+  it('requires the published PRD and Product/QA review only on the UI path', async () => {
+    const template = buildSoftwareDeliveryWorkflowTemplate();
+    const design = (template.steps as Array<Record<string, unknown>>).find(
+      (step) => step.key === 'design',
+    )!;
+    expect(design).toMatchObject({
+      prototypeRequired: true,
+      baselinePolicy: 'PUBLISHED_PRD',
+      deps: [],
+      inputBindings: [{ inputKey: 'prd', source: 'PUBLISHED_PRD' }],
+      gates: [{ mode: 'ALL', reviewerSlots: ['prototype-product', 'task-acceptance'] }],
+    });
+    const noUi = buildSoftwareDeliveryWorkflowTemplate({ excludeUi: true });
+    expect(JSON.stringify(noUi)).not.toContain('prototype');
+    design.gates = [{ mode: 'ALL', reviewerSlots: ['task-acceptance'] }];
+    const result = await compileWorkflowDefinition(template, {
+      roleIdsByKey,
+      packageLocks: locksFor(SOFTWARE_DELIVERY_ROLE_KEYS),
+      packageContracts: contractsFor(SOFTWARE_DELIVERY_ROLE_KEYS),
+    });
+    expect(result.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'WORKFLOW_PROTOTYPE_CONTRACT_INVALID' }),
+      ]),
+    );
+  });
+
   it('allows early case design and requires execution evidence after both implementations and the cases', () => {
     const template = buildSoftwareDeliveryWorkflowTemplate();
     const steps = template.steps as Array<Record<string, unknown>>;
@@ -329,6 +356,13 @@ describe('software delivery template', () => {
     expect(result.compiledRules?.inputSources.map((source) => source.source)).toEqual(
       expect.arrayContaining(['TASK_SNAPSHOT', 'UPSTREAM_ARTIFACT', 'PUBLISHED_KNOWLEDGE']),
     );
+    expect(result.compiledRules?.inputSources).toContainEqual({
+      stepKey: 'design',
+      inputKey: 'prd',
+      required: true,
+      source: 'PUBLISHED_PRD',
+      reference: 'prd',
+    });
     expect(usedWorkflowRoleKeys(template)).toEqual([...SOFTWARE_DELIVERY_ROLE_KEYS].sort());
   });
 

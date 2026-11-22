@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { basename, extname, resolve } from 'node:path';
-import { ACCEPTANCE_KEY_PATTERN, sha256Bytes } from '@workmesh/shared';
+import { ACCEPTANCE_KEY_PATTERN, parseJsonStrict, sha256Bytes } from '@workmesh/shared';
+import { isUuid } from './config';
 import { CliError } from './errors';
 import type { SourceFile } from './receipts';
 
@@ -55,17 +56,36 @@ export async function parseCandidateJson(value: string, optionName: string): Pro
     }
   }
   try {
-    return JSON.parse(text) as unknown;
+    return parseJsonStrict(text);
   } catch {
     throw new CliError(
       'LOCAL_INPUT_INVALID',
-      `${optionName} 必须是合法 JSON，或使用 @<path> 指定 JSON 文件`,
+      `${optionName} 必须是无重复字段的合法 JSON，或使用 @<path> 指定 JSON 文件`,
     );
   }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function candidateResultRefs(data: unknown) {
+  if (!isRecord(data)) throw new CliError('PROTOCOL_INVALID', '候选响应结构非法');
+  const document = isRecord(data.document) ? data.document : {};
+  const revision = isRecord(data.revision) ? data.revision : {};
+  const text = (value: unknown) => (typeof value === 'string' ? value : null);
+  return {
+    documentId: text(data.documentId) ?? text(document.id) ?? text(revision.documentId),
+    revisionId: text(data.revisionId) ?? text(revision.id),
+    reviewRequestId: text(data.reviewRequestId) ?? text(revision.reviewRequestId),
+  };
+}
+
+export function requireCandidateResultRefs(data: unknown) {
+  const { documentId, revisionId, reviewRequestId } = candidateResultRefs(data);
+  if (!isUuid(documentId) || !isUuid(revisionId) || !isUuid(reviewRequestId))
+    throw new CliError('PROTOCOL_INVALID', '候选响应缺少有效的文档、修订或评审编号。');
+  return { documentId, revisionId, reviewRequestId };
 }
 
 function validatePrdBinding(request: CandidateRequest): void {
@@ -118,8 +138,10 @@ function validatePrdBinding(request: CandidateRequest): void {
         '--delivery-scope.excludedRoles 必须是 {roleId, reason} 数组',
       );
   }
+  validatePrdAcceptance(request.acceptance);
+}
 
-  const acceptance = request.acceptance;
+export function validatePrdAcceptance(acceptance: unknown): void {
   if (!Array.isArray(acceptance) || acceptance.length === 0)
     throw new CliError('VALIDATION_FAILED', '--acceptance 必须是非空 JSON 数组或 @<path>');
   if (acceptance.length > 200)
@@ -156,6 +178,7 @@ function validatePrdBinding(request: CandidateRequest): void {
 export async function buildCandidate(
   projectId: string,
   request: CandidateRequest,
+  prepared?: { bytes: Buffer; sourceFiles: SourceFile[] },
 ): Promise<CandidatePayload> {
   if (!UUID.test(projectId)) throw new CliError('VALIDATION_FAILED', '工作区 projectId 非法');
   if (request.knowledgeBaseId !== undefined && !UUID.test(request.knowledgeBaseId))
@@ -190,13 +213,14 @@ export async function buildCandidate(
     );
 
   const path = resolve(request.file);
-  let bytes: Buffer;
-  try {
-    bytes = Buffer.from(await readFile(path));
-  } catch {
-    throw new CliError('LOCAL_INPUT_INVALID', `无法读取候选文件：${path}`);
+  let bytes = prepared?.bytes;
+  if (!bytes) {
+    try {
+      bytes = await readFile(path);
+    } catch {
+      throw new CliError('LOCAL_INPUT_INVALID', `无法读取候选文件：${path}`);
+    }
   }
-  const digest = await sha256Bytes(new Uint8Array(bytes));
   const mimeType = MIME[extname(path).toLowerCase()] ?? 'application/octet-stream';
   const title = (request.title ?? basename(path)).slice(0, 200);
   const body: Record<string, unknown> = {
@@ -208,7 +232,9 @@ export async function buildCandidate(
     body.basisUnderstandingRevisionId = request.basisUnderstandingRevisionId;
   if (request.deliveryScope !== undefined) body.deliveryScope = request.deliveryScope;
   if (request.acceptance !== undefined) body.acceptance = request.acceptance;
-  const sourceFiles = [{ path, sha256: digest, byteLength: bytes.length }];
+  const sourceFiles = prepared?.sourceFiles ?? [
+    { path, sha256: await sha256Bytes(bytes), byteLength: bytes.length },
+  ];
   if (request.documentId) {
     return {
       relativeRoute: `/documents/${encodeURIComponent(request.documentId)}/revisions`,

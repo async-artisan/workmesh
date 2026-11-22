@@ -217,6 +217,30 @@ export class V1PublicationPrismaRepository implements V1PublicationRepository {
     return revisions.map((revision) => toRevisionSnapshot(revision, document));
   }
 
+  async listRevisionsForDocuments(
+    documents: readonly Pick<
+      V1DocumentView,
+      'id' | 'knowledgeBaseId' | 'projectId' | 'currentPublishedRevisionId'
+    >[],
+  ): Promise<Map<string, V1RevisionSnapshot[]>> {
+    const result = new Map<string, V1RevisionSnapshot[]>();
+    if (documents.length === 0) return result;
+    const documentById = new Map(documents.map((document) => [document.id, document]));
+    const rows = await this.prisma.documentRevision.findMany({
+      where: { documentId: { in: [...documentById.keys()] } },
+      orderBy: [{ documentId: 'asc' }, { seq: 'desc' }],
+      select: REVISION_SUMMARY_SELECT,
+    });
+    for (const row of rows) {
+      const document = documentById.get(row.documentId);
+      if (!document) continue;
+      const items = result.get(row.documentId) ?? [];
+      items.push(toRevisionSnapshot(row, document));
+      result.set(row.documentId, items);
+    }
+    return result;
+  }
+
   async isAssignedReviewer(revisionId: string, userId: string): Promise<boolean> {
     const slot = await this.prisma.approvalSlot.findFirst({
       where: { reviewRequest: { documentRevisionId: revisionId }, requiredUserId: userId },

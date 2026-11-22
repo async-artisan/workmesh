@@ -4,6 +4,9 @@ import { getCsrfToken } from '../api/client';
 import { bootstrapSession } from '../api/auth';
 import { invitationApi, type InvitationView } from '../api/resources';
 import { useAuthStore } from '../store/auth';
+import { useProjectStore } from '../store/project';
+import { canDecideWorkbenchReview } from '../lib/notificationDisplay';
+import { getWorkbenchSnapshot, invalidateWorkbenchSnapshot } from '../lib/workbenchSnapshot';
 import {
   describeAccountError,
   isEmailAlreadyRegistered,
@@ -31,9 +34,35 @@ export function Invite({ token: tokenProp }: { token?: string } = {}) {
   const [needsLogin, setNeedsLogin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [firstReview, setFirstReview] = useState<{ projectId: string; id: string } | null>(null);
+  const joinedProjectId = joined?.projectId;
+
+  useEffect(() => {
+    if (!joinedProjectId) return;
+    let alive = true;
+    invalidateWorkbenchSnapshot();
+    useProjectStore.getState().setProjectId(joinedProjectId);
+    void useProjectStore.getState().refreshProjects();
+    void getWorkbenchSnapshot(joinedProjectId)
+      .then((snapshot) => {
+        const review = snapshot.reviews
+          .filter((item) => item.projectId === joinedProjectId && canDecideWorkbenchReview(item))
+          .sort((left, right) => (right.ageSeconds ?? -1) - (left.ageSeconds ?? -1))[0];
+        if (alive)
+          setFirstReview(review ? { projectId: joinedProjectId, id: review.reviewId } : null);
+      })
+      .catch(() => {
+        if (alive) setFirstReview(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [joinedProjectId]);
 
   useEffect(() => {
     let alive = true;
+    setJoined(null);
+    setFirstReview(null);
     setLoading(true);
     setError(null);
     // 先建立匿名会话拿 CSRF；已登录时也不会清掉现有会话。
@@ -146,6 +175,7 @@ export function Invite({ token: tokenProp }: { token?: string } = {}) {
   }
 
   if (joined) {
+    const projectQuery = `projectId=${encodeURIComponent(joined.projectId)}`;
     return (
       <section className="auth-card">
         <span className="eyebrow">邀请已接受</span>
@@ -154,18 +184,34 @@ export function Invite({ token: tokenProp }: { token?: string } = {}) {
           角色：{joined.roleKeys.join('、') || '（无）'}。工作台已经可以打开。
         </p>
         <p className="muted">
-          如需让本地 Agent 参与项目，请进入项目接入页生成一次性接入码，选择角色、终端和本地目录，
-          再复制 workspace init --join 预览命令。邀请链接用于加入项目，接入码用于本机绑定； Agent
-          仍需在浏览器完成设备授权。
+          只负责评审？可以直接在浏览器处理，不必配置本机。需要本地 Agent
+          执行时，先到接入页获取接入码， 再复制 workspace init --join 预览命令并完成设备授权。
         </p>
+        {firstReview?.projectId === joined.projectId && (
+          <button
+            className="primary"
+            type="button"
+            onClick={() =>
+              navigate(`/reviews/${encodeURIComponent(firstReview.id)}?${projectQuery}`, {
+                replace: true,
+              })
+            }
+          >
+            打开我的首个待评审
+          </button>
+        )}
         <button
           className="ghost"
           type="button"
-          onClick={() => navigate(`/workspace?projectId=${encodeURIComponent(joined.projectId)}`)}
+          onClick={() => navigate(`/workspace?${projectQuery}&onboarding=1`, { replace: true })}
         >
           配置本地 Agent 接入
         </button>
-        <button className="primary" type="button" onClick={() => navigate('/', { replace: true })}>
+        <button
+          className="primary"
+          type="button"
+          onClick={() => navigate(`/?${projectQuery}`, { replace: true })}
+        >
           进入工作台
         </button>
       </section>
@@ -184,7 +230,18 @@ export function Invite({ token: tokenProp }: { token?: string } = {}) {
         <span className="eyebrow">邀请链接</span>
         <h1>{view.project.name}</h1>
         <p className="muted">{text}</p>
-        <button className="primary" type="button" onClick={() => navigate('/', { replace: true })}>
+        <button
+          className="primary"
+          type="button"
+          onClick={() =>
+            navigate(
+              user && view.status === 'ACCEPTED'
+                ? `/?projectId=${encodeURIComponent(view.project.id)}`
+                : '/',
+              { replace: true },
+            )
+          }
+        >
           进入工作台
         </button>
       </section>

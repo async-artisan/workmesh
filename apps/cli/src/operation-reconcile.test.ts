@@ -7,7 +7,7 @@ import { CliError } from './errors';
 import { reconcileOperation } from './operation-reconcile';
 import { beginOperation, readReceipt } from './receipts';
 
-async function scenario() {
+async function scenario(route = '/tasks/task/claims') {
   const workspaceDir = await mkdtemp(join(tmpdir(), 'wm-reconcile-'));
   const operationId = randomUUID();
   const local = await beginOperation({
@@ -16,7 +16,7 @@ async function scenario() {
     scopeKey: 'scope',
     credentialId: 'credential',
     method: 'POST',
-    relativeRoute: '/tasks/task/claims',
+    relativeRoute: route,
     requestDigest: 'a'.repeat(64),
     sourceFiles: [],
   });
@@ -25,7 +25,7 @@ async function scenario() {
     status: 'COMMITTED',
     projectId: 'project',
     method: 'POST',
-    route: '/api/v1/tasks/task/claims',
+    route: `/api/v1${route}`,
     requestDigest: 'b'.repeat(64),
     resultRefs: { claimId: 'claim', version: 4 },
     committedAt: '2026-11-09T00:00:00Z',
@@ -49,6 +49,25 @@ describe('reconcile original operation', () => {
     expect(result.updated.status).toBe('COMMITTED');
     expect(result.updated.requestDigest).toBe('a'.repeat(64));
     expect(result.server.requestDigest).toBe('b'.repeat(64));
+  });
+  it('stores only document candidate identifiers from a server response snapshot', async () => {
+    const { args, server } = await scenario('/projects/project/documents');
+    const documentId = randomUUID();
+    const revisionId = randomUUID();
+    const reviewRequestId = randomUUID();
+    const { updated } = await reconcileOperation({
+      ...args,
+      fetchReceipt: async () => ({
+        ...server,
+        resultRefs: {
+          document: { id: documentId },
+          revision: { id: revisionId },
+          reviewRequestId,
+          slots: [],
+        },
+      }),
+    });
+    expect(updated.resultRefs).toEqual({ documentId, revisionId, reviewRequestId });
   });
   it.each(['operationKey', 'projectId', 'method', 'route'])(
     'preserves pending when server %s is inconsistent',

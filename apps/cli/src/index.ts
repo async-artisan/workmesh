@@ -41,23 +41,35 @@ import {
 } from './role-context-diagnostics';
 import { renderChangeGuidance } from './change-guidance';
 import { renderCodeEvidence } from './code-evidence';
-import type { CodeEvidenceDiagnostics } from '@workmesh/shared';
+import {
+  CLARIFICATION_TEXT_MAX_LENGTH,
+  type ClarificationMutationResult,
+  type ClarificationPage,
+  type ClarificationProposal,
+  type ClarificationResponsePage,
+  type CodeEvidenceDiagnostics,
+} from '@workmesh/shared';
 import type { TaskInputStatusView } from '@workmesh/shared';
-import { buildCandidate, parseCandidateJson, type CandidateKind } from './candidate';
+import {
+  buildCandidate,
+  parseCandidateJson,
+  requireCandidateResultRefs,
+  type CandidateKind,
+} from './candidate';
 import { buildDeliver } from './deliver';
+import { buildPrototype, verifyPrototype } from './prototype';
 import { checkQualityFile } from './quality';
 import {
   answerQuestion,
   confirmUnderstanding,
   createProductRun,
-  promoteBrainstorm,
   selectBrainstormOption,
   updateBrainstorm,
   loadProductRun,
   saveProductRun,
+  submitProductRequirement,
   updateUnderstanding,
   writePrdDraft,
-  type ProductUnderstanding,
 } from './product';
 import { installRolePackage } from './roles';
 import { runSetup } from './setup';
@@ -86,6 +98,7 @@ import {
   resolveActiveWorkspace,
 } from './workspace-config';
 import { registerWorkspaceCommands, renderWorkspaceRecovery } from './workspace-command';
+import { prepareWorkspaceOnboard, submitWorkspaceOnboard } from './workspace-onboard';
 
 type Connection = {
   workspaceDir: string;
@@ -139,9 +152,11 @@ export function reviewSubjectOf(
     : { kind: 'DOCUMENT_REVISION', id: assertUuid(revision ?? '', '--document-revision') };
 }
 
-async function connect(command: Command): Promise<Connection> {
+async function connect(
+  command: Command,
+  workspaceDir = workspaceDirOf(optionsOf(command)),
+): Promise<Connection> {
   const options = optionsOf(command);
-  const workspaceDir = workspaceDirOf(options);
   const active = await resolveActiveWorkspace(workspaceDir);
   const workspace = active.kind === 'V1' ? active.config : legacyWorkspaceView(active.config);
   const platform = resolvePlatform(workspace, str(options, 'api'));
@@ -257,6 +272,47 @@ function asRecord(value: unknown, message: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function requirementIdOf(data: unknown): string {
+  const { id } = asRecord(data, '需求响应结构非法');
+  if (typeof id !== 'string' || !id) throw new CliError('PROTOCOL_INVALID', '需求响应缺少 id');
+  return id;
+}
+
+async function writeProductRequirement(
+  connection: Connection,
+  command: Command,
+  intent: Parameters<typeof submitProductRequirement>[1],
+): Promise<void> {
+  const { run, requestId } = await submitProductRequirement(
+    connection.workspaceDir,
+    intent,
+    async (pending, operation) => {
+      const written = await writeWithReceipt(connection, command, {
+        method: 'POST',
+        route: `/projects/${encodeURIComponent(pending.projectId)}/requirements`,
+        body: { title: pending.title, description: pending.sourceText },
+        operation,
+        resultRefs: (data) => ({ requirementId: requirementIdOf(data) }),
+      });
+      return { requirementId: requirementIdOf(written.data), requestId: written.requestId };
+    },
+  );
+  emit(
+    command,
+    {
+      requestId: run.requestId,
+      requirementId: run.requirementId,
+      mode: run.mode,
+      status: run.status,
+      revision: run.revision,
+      operationId: run.creation!.operationId,
+      replayed: requestId === null,
+    },
+    requestId ?? randomUUID(),
+    () => console.log(`正式需求已关联：${run.requestId}（${run.requirementId}）`),
+  );
+}
+
 function pick(record: Record<string, unknown>, keys: string[]): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const key of keys) if (record[key] !== undefined) result[key] = record[key];
@@ -339,6 +395,7 @@ function buildProgram(): Command {
     console.log(
       '新成员接入：workmesh workspace init --join <code> --root <dir> --api <base> --role <role>',
     );
+    console.log('历史项目知识初始化：workmesh workspace onboard --help');
     console.log(
       '按角色 SOP 本地生产；交付后按返回的评审编号，用 review show 查询并在 Web 完成人工确认。',
     );
@@ -951,7 +1008,10 @@ function buildProgram(): Command {
     const sourceText = str(raw, 'text')?.trim();
     if (!title || !sourceText)
       throw new CliError('VALIDATION_FAILED', '--title 和 --text 不能为空');
-    const requestId = str(raw, 'request') ?? randomUUID();
+    const requestedOperation = str(raw, 'operation');
+    const operationId =
+      requestedOperation === undefined ? undefined : operationIdOf(requestedOperation);
+    const requestId = str(raw, 'request') ?? operationId ?? randomUUID();
     if (mode === 'BRAINSTORM') {
       const run = createProductRun({
         requestId,
@@ -973,44 +1033,14 @@ function buildProgram(): Command {
       );
       return;
     }
-    const written = await writeWithReceipt(connection, command, {
-      method: 'POST',
-      route: `/projects/${encodeURIComponent(connection.workspace.projectId)}/requirements`,
-      body: { title, description: sourceText },
-      operation: str(raw, 'operation'),
-      resultRefs: (data) => {
-        const record = asRecord(data, '需求响应结构非法');
-        return { requirementId: typeof record.id === 'string' ? record.id : null };
-      },
-    });
-    const record = asRecord(written.data, '需求响应结构非法');
-    const requirementId = typeof record.id === 'string' ? record.id : '';
-    if (!requirementId) throw new CliError('PROTOCOL_INVALID', '需求响应缺少 id');
-    const run = createProductRun({
+    await writeProductRequirement(connection, command, {
+      kind: 'START',
       requestId,
-      requirementId,
       projectId: connection.workspace.projectId,
       title,
       sourceText,
-      mode: 'REQUIREMENT',
+      operationId,
     });
-    await saveProductRun(connection.workspaceDir, run);
-    emit(
-      command,
-      {
-        requestId,
-        requirementId,
-        mode: run.mode,
-        status: run.status,
-        revision: run.revision,
-        operationId: written.operationId,
-      },
-      written.requestId,
-      () => {
-        console.log(`Product Agent 需求已创建：${requestId}（${requirementId}）`);
-        console.log('下一步：product update --request <id> --understanding @understanding.json');
-      },
-    );
   });
 
   const brainstorm = product.command('brainstorm').description('本地头脑风暴工作区');
@@ -1023,12 +1053,16 @@ function buildProgram(): Command {
       .requiredOption('--brainstorm <json>', '头脑风暴 JSON 或 @path'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     const input = await parseCandidateJson(str(raw, 'brainstorm') ?? '', '--brainstorm');
     if (!input || typeof input !== 'object' || Array.isArray(input))
       throw new CliError('VALIDATION_FAILED', '--brainstorm 必须是 JSON 对象');
     const next = updateBrainstorm(run, input as never);
-    await saveProductRun(connection.workspaceDir, next);
+    await saveProductRun(connection.workspaceDir, next, run.revision);
     emitLocal(
       command,
       {
@@ -1050,9 +1084,13 @@ function buildProgram(): Command {
       .requiredOption('--option <id>', '方案 ID'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     const next = selectBrainstormOption(run, str(raw, 'option') ?? '');
-    await saveProductRun(connection.workspaceDir, next);
+    await saveProductRun(connection.workspaceDir, next, run.revision);
     emitLocal(
       command,
       {
@@ -1072,36 +1110,13 @@ function buildProgram(): Command {
       .option('--operation <uuid>', '复用已有幂等操作'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
-    const promoted = promoteBrainstorm(run);
-    const written = await writeWithReceipt(connection, command, {
-      method: 'POST',
-      route: `/projects/${encodeURIComponent(connection.workspace.projectId)}/requirements`,
-      body: { title: run.title, description: run.sourceText },
-      operation: str(raw, 'operation'),
-      resultRefs: (data) => {
-        const record = asRecord(data, '需求响应结构非法');
-        return { requirementId: typeof record.id === 'string' ? record.id : null };
-      },
+    const requestedOperation = str(raw, 'operation');
+    await writeProductRequirement(connection, command, {
+      kind: 'PROMOTE',
+      requestId: str(raw, 'request') ?? '',
+      projectId: connection.workspace.projectId,
+      operationId: requestedOperation === undefined ? undefined : operationIdOf(requestedOperation),
     });
-    const record = asRecord(written.data, '需求响应结构非法');
-    const requirementId = typeof record.id === 'string' ? record.id : '';
-    if (!requirementId) throw new CliError('PROTOCOL_INVALID', '需求响应缺少 id');
-    const next = { ...promoted, requirementId };
-    await saveProductRun(connection.workspaceDir, next);
-    emit(
-      command,
-      {
-        requestId: next.requestId,
-        requirementId,
-        mode: next.mode,
-        status: next.status,
-        revision: next.revision,
-        operationId: written.operationId,
-      },
-      written.requestId,
-      () => console.log(`头脑风暴已提升为正式需求：${next.requestId}（${requirementId}）`),
-    );
   });
 
   withIO(
@@ -1111,10 +1126,18 @@ function buildProgram(): Command {
       .requiredOption('--request <id>', '本地协议 request ID'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     emitLocal(command, run, () => {
       console.log(`${run.requestId}  ${run.mode}  ${run.status}  revision ${run.revision}`);
       console.log(`需求：${run.title}（${run.requirementId}）`);
+      if (run.creation && !run.requirementId)
+        console.log(
+          `正式需求创建结果待核对：以原 request 重试 ${run.creation.kind === 'START' ? 'start' : 'promote'}。`,
+        );
       console.log(`当前问题：${run.understanding.currentQuestionId ?? '无'}`);
       if (run.understanding.currentQuestionId) {
         const question = run.understanding.questions[0];
@@ -1132,12 +1155,14 @@ function buildProgram(): Command {
       .requiredOption('--understanding <json>', '理解稿 JSON 或 @path'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     const input = await parseCandidateJson(str(raw, 'understanding') ?? '', '--understanding');
-    if (!input || typeof input !== 'object' || Array.isArray(input))
-      throw new CliError('VALIDATION_FAILED', '--understanding 必须是 JSON 对象');
-    const next = updateUnderstanding(run, input as Partial<ProductUnderstanding>);
-    await saveProductRun(connection.workspaceDir, next);
+    const next = updateUnderstanding(run, input);
+    await saveProductRun(connection.workspaceDir, next, run.revision);
     emitLocal(
       command,
       {
@@ -1166,16 +1191,18 @@ function buildProgram(): Command {
       ),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
-    const answer = str(raw, 'answer')?.trim();
-    if (!answer) throw new CliError('VALIDATION_FAILED', '--answer 不能为空');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
+    const answer = str(raw, 'answer') ?? '';
     const appliedTo = (str(raw, 'apply-to') ?? '')
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean);
-    if (!appliedTo.length) throw new CliError('VALIDATION_FAILED', '--apply-to 不能为空');
     const next = answerQuestion(run, str(raw, 'question') ?? '', answer, appliedTo);
-    await saveProductRun(connection.workspaceDir, next);
+    await saveProductRun(connection.workspaceDir, next, run.revision);
     emitLocal(
       command,
       {
@@ -1199,9 +1226,13 @@ function buildProgram(): Command {
       .requiredOption('--request <id>', '本地协议 request ID'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     const next = confirmUnderstanding(run);
-    await saveProductRun(connection.workspaceDir, next);
+    await saveProductRun(connection.workspaceDir, next, run.revision);
     emitLocal(
       command,
       {
@@ -1217,13 +1248,18 @@ function buildProgram(): Command {
   withIO(
     product
       .command('draft')
-      .description('从已确认理解稿生成 PRD 草稿文件')
+      .description('从已确认理解稿生成 PRD 草稿；配置 prdReview 时生成待评审稿')
       .requiredOption('--request <id>', '本地协议 request ID')
       .option('--file <path>', '输出路径'),
   ).action(async (raw: Options, command: Command) => {
     const connection = await connect(command);
-    const run = await loadProductRun(connection.workspaceDir, str(raw, 'request') ?? '');
+    const run = await loadProductRun(
+      connection.workspaceDir,
+      str(raw, 'request') ?? '',
+      connection.workspace.projectId,
+    );
     const next = await writePrdDraft(connection.workspaceDir, run, str(raw, 'file'));
+    const { prdReview, acceptance } = next.understanding;
     emitLocal(
       command,
       {
@@ -1231,8 +1267,55 @@ function buildProgram(): Command {
         status: next.status,
         revision: next.revision,
         file: next.prdDraftPath,
+        ...(prdReview && {
+          acceptance: acceptance.map(({ key, text, verification }) => ({
+            key,
+            text: text.trim(),
+            verification,
+          })),
+        }),
       },
-      () => console.log(`PRD 草稿已生成：${next.prdDraftPath}`),
+      () =>
+        console.log(
+          `${prdReview ? 'PRD 待评审稿（未提交）' : 'PRD 草稿'}已生成：${next.prdDraftPath}`,
+        ),
+    );
+  });
+
+  const prototype = program.command('prototype').description('打包并核对绑定已发布 PRD 的原型');
+  withIO(
+    prototype
+      .command('build')
+      .description('打包单个 HTML，不执行原型或项目脚本')
+      .requiredOption('--snapshot <uuid>', '当前任务快照')
+      .requiredOption('--file <path>', 'UTF-8 HTML 原型')
+      .requiredOption('--bundle <path>', '原型包输出路径'),
+  ).action(async (raw: Options, command: Command) => {
+    const connection = await connect(command);
+    const snapshot = await fetchSnapshot(
+      connection.client,
+      assertUuid(str(raw, 'snapshot'), '--snapshot'),
+    );
+    const result = await buildPrototype(snapshot, str(raw, 'file')!, str(raw, 'bundle')!);
+    emitLocal(command, result, () =>
+      console.log(`原型已打包；用 --json 获取交付清单。SHA-256 ${result.prototypeSha256}`),
+    );
+  });
+  withIO(
+    prototype
+      .command('verify')
+      .description('检查包与指定快照、PRD 及 HTML 字节是否一致，不验证运行行为')
+      .requiredOption('--snapshot <uuid>', '当前任务快照')
+      .requiredOption('--bundle <path>', '待核对原型包'),
+  ).action(async (raw: Options, command: Command) => {
+    const connection = await connect(command);
+    const snapshot = await fetchSnapshot(
+      connection.client,
+      assertUuid(str(raw, 'snapshot'), '--snapshot'),
+    );
+    const result = await verifyPrototype(snapshot, str(raw, 'bundle')!);
+    emitLocal(command, result, () =>
+      console.log(`原型结构及绑定通过；未执行页面。SHA-256 ${result.prototypeSha256}`),
     );
   });
 
@@ -1822,6 +1905,126 @@ function buildProgram(): Command {
     });
   });
 
+  const clarification = program
+    .command('clarification')
+    .description('提出任务澄清、读取问题与人工答复');
+  withIO(
+    clarification
+      .command('ask')
+      .description('在当前认领下提出澄清；默认阻塞该任务，只有 Web HUMAN 能答复')
+      .requiredOption('--task <uuid>', 'task UUID')
+      .requiredOption('--claim <uuid>', 'current claim UUID')
+      .requiredOption('--expected-version <n>', 'task version from tasks show')
+      .requiredOption('--expected-generation <n>', 'task generation from tasks show')
+      .requiredOption('--question <text>', '问题与解除条件，不含凭据或私有资料正文')
+      .option('--non-blocking', '仅提问，不阻塞')
+      .option('--snapshot <uuid>', 'current snapshot reference')
+      .option('--depends-on <uuid>', 'direct predecessor of this task')
+      .option('--operation <uuid>', 'reuse the original idempotency key'),
+  ).action(async (raw: Options, command: Command) => {
+    const taskId = assertUuid(str(raw, 'task'), '--task');
+    const snapshot = str(raw, 'snapshot');
+    const dependency = str(raw, 'depends-on');
+    const body: ClarificationProposal = {
+      claimId: assertUuid(str(raw, 'claim'), '--claim'),
+      expectedTaskVersion: positiveVersion(raw, 'expected-version'),
+      expectedTaskGeneration: positiveVersion(raw, 'expected-generation'),
+      question: discussionText(raw, 'question', CLARIFICATION_TEXT_MAX_LENGTH),
+      blocksTask: !flag(raw, 'non-blocking'),
+      ...(snapshot ? { snapshotId: assertUuid(snapshot, '--snapshot') } : {}),
+      ...(dependency ? { dependsOnTaskId: assertUuid(dependency, '--depends-on') } : {}),
+    };
+    const connection = await connect(command);
+    const written = await writeWithReceipt(connection, command, {
+      method: 'POST',
+      route: `/tasks/${taskId}/clarifications`,
+      body,
+      operation: str(raw, 'operation'),
+      resultRefs: (data) => {
+        const record = asRecord(data, '澄清响应结构非法');
+        return {
+          taskId,
+          clarificationId:
+            typeof record.clarificationId === 'string' ? record.clarificationId : null,
+          taskVersion: typeof record.taskVersion === 'number' ? record.taskVersion : null,
+          taskGeneration: typeof record.taskGeneration === 'number' ? record.taskGeneration : null,
+        };
+      },
+    });
+    const result = written.data as ClarificationMutationResult;
+    emit(command, { ...result, operationId: written.operationId }, written.requestId, () => {
+      console.log(
+        `澄清 ${result.clarificationId} · 提交时任务第 ${result.taskGeneration} 代 v${result.taskVersion} · ${result.taskWorkStatus}`,
+      );
+      console.log(`读取当前问题：workmesh clarification list --task ${taskId}`);
+      console.log(`操作编号 ${written.operationId}`);
+    });
+  });
+  withIO(
+    clarification
+      .command('list')
+      .description('读取任务澄清与最近一次答复')
+      .requiredOption('--task <uuid>', 'task UUID')
+      .option('--cursor <uuid>', 'nextCursor from a previous page'),
+  ).action(async (raw: Options, command: Command) => {
+    const taskId = assertUuid(str(raw, 'task'), '--task');
+    const cursor = str(raw, 'cursor');
+    const connection = await connect(command);
+    const { data, requestId } = await connection.client.request<ClarificationPage>(
+      'GET',
+      `/tasks/${taskId}/clarifications`,
+      {
+        query: { cursor: cursor ? assertUuid(cursor, '--cursor') : undefined },
+      },
+    );
+    emit(command, data, requestId, () => {
+      console.log(
+        `任务第 ${data.task.generation} 代 v${data.task.version} · ${data.task.workStatus}`,
+      );
+      for (const item of data.items) {
+        console.log(
+          `${item.id} · 第 ${item.taskGeneration} 代 · ${item.status} · ${item.question}`,
+        );
+        if (item.latestResponse)
+          console.log(`  ${item.latestResponse.decision}：${item.latestResponse.body}`);
+      }
+      if (data.nextCursor)
+        console.log(
+          `下一页：workmesh clarification list --task ${taskId} --cursor ${data.nextCursor}`,
+        );
+    });
+  });
+  withIO(
+    clarification
+      .command('responses')
+      .description('分页读取澄清的人工答复历史')
+      .requiredOption('--task <uuid>', 'task UUID')
+      .requiredOption('--clarification <uuid>', 'clarification UUID')
+      .option('--before-version <n>', 'nextBeforeVersion from a previous page'),
+  ).action(async (raw: Options, command: Command) => {
+    const taskId = assertUuid(str(raw, 'task'), '--task');
+    const id = assertUuid(str(raw, 'clarification'), '--clarification');
+    const beforeVersion = str(raw, 'before-version')
+      ? positiveVersion(raw, 'before-version')
+      : undefined;
+    const connection = await connect(command);
+    const { data, requestId } = await connection.client.request<ClarificationResponsePage>(
+      'GET',
+      `/tasks/${taskId}/clarifications/${id}/responses`,
+      {
+        query: { beforeVersion },
+      },
+    );
+    emit(command, data, requestId, () => {
+      for (const item of data.items)
+        console.log(`v${item.version} · ${item.decision} · ${item.author.label}：${item.body}`);
+      if (data.nextBeforeVersion !== null)
+        console.log(
+          `下一页：workmesh clarification responses --task ${taskId} --clarification ${id} --before-version ${data.nextBeforeVersion}`,
+        );
+    });
+  });
+
   const tasks = program.command('tasks').description('发现任务、核对版本与后续操作');
   withIO(
     tasks
@@ -2135,7 +2338,80 @@ function buildProgram(): Command {
     });
   });
 
-  registerWorkspaceCommands(program);
+  const workspace = registerWorkspaceCommands(program);
+  withIO(
+    workspace
+      .command('onboard')
+      .description('历史项目知识初始化：预览指定资料，确认后批量提交候选')
+      .option('--kb <id>', '目标知识库 UUID')
+      .option('--file <path...>', '明确选定的工作区相对路径（Markdown / TXT）')
+      .option('--apply <digest>', '使用预览摘要确认提交'),
+  ).action(async (raw: Options, command: Command) => {
+    const io = optionsOf(command);
+    const { root, sources, plan } = await prepareWorkspaceOnboard({
+      dir: workspaceDirOf(io),
+      api: str(io, 'api'),
+      files: listOf(raw, 'file'),
+      knowledgeBaseId: str(raw, 'kb'),
+    });
+    const digest = str(raw, 'apply');
+    if (digest === undefined) {
+      emitLocal(command, { ...plan, writes: [] }, () => {
+        console.log('历史项目知识预览（只读）');
+        if (!plan.target) console.log('提交前请完成工作区绑定并指定 --kb <uuid>。');
+        else {
+          const { platform, projectId, roleKey, knowledgeBaseId } = plan.target;
+          console.log(
+            `${platform.origin}${platform.apiBasePath} · 项目 ${projectId} · 角色 ${roleKey} · 知识库 ${knowledgeBaseId}`,
+          );
+        }
+        for (const path of plan.suggestions) console.log(`建议资料 ${path}`);
+        for (const file of plan.files) {
+          const source = file.commitSha ? `Git ${file.commitSha}` : '本机未核验';
+          console.log(
+            `${file.path} · ${source} · ${file.byteLength} 字节 · SHA-256 ${file.sha256}`,
+          );
+        }
+        if (plan.digest)
+          console.log(`核对原文、范围和目标后，在原命令末尾追加 --apply ${plan.digest}`);
+        else console.log('使用 --file <相对路径...> 选择资料并生成提交预览。');
+      });
+      return;
+    }
+    const target = plan.target;
+    if (!target || plan.digest !== digest)
+      throw new CliError('VALIDATION_FAILED', '目标或资料与预览不一致。请去掉 --apply 重新预览。');
+    const connection = await connect(command, root);
+    const current = connection.workspace;
+    if (
+      current.projectId !== target.projectId ||
+      current.roleKey !== target.roleKey ||
+      current.platform.origin !== target.platform.origin ||
+      current.platform.apiBasePath !== target.platform.apiBasePath
+    )
+      throw new CliError('VALIDATION_FAILED', '工作区绑定已变化，请重新预览。');
+    const items = await submitWorkspaceOnboard({
+      ...connection,
+      target,
+      sources,
+      write: (candidate, operation) =>
+        writeWithReceipt(connection, command, {
+          method: 'POST',
+          route: candidate.relativeRoute,
+          body: candidate.body,
+          sourceFiles: candidate.sourceFiles,
+          operation,
+          resultRefs: requireCandidateResultRefs,
+        }),
+    });
+    emitLocal(command, { target, items }, () => {
+      for (const item of items)
+        console.log(
+          `${item.path} · ${item.reused ? '已复用' : '已提交'} · 评审 ${item.reviewRequestId}`,
+        );
+      console.log('请在 Web 审核并发布知识。');
+    });
+  });
 
   return program;
 }

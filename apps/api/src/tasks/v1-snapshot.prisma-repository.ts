@@ -8,6 +8,7 @@ import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import {
   compareSemver,
   isStrictSemver,
+  PROTOTYPE_MEDIA_TYPE,
   sha256Bytes,
   V1_ERROR_CODES,
   WorkmeshError,
@@ -26,6 +27,7 @@ import type {
   V1SnapshotView,
 } from './v1-snapshot.repository';
 import { snapshotBaselinePolicyOf, snapshotDependenciesOf } from './v1-snapshot-step';
+import { prototypeKnowledgeBaseId } from './v1-prototype';
 
 function claimScopeKeyOf(userId: string, credentialId: string | null): string {
   return credentialId ? `agent:${credentialId}` : `user:${userId}`;
@@ -100,11 +102,30 @@ export class V1SnapshotPrismaRepository implements V1SnapshotRepository {
   }
 
   async findResourceScope(kind: 'ARTIFACT' | 'ROLE_RESOURCE', targetId: string) {
-    if (kind === 'ARTIFACT')
-      return this.prisma.artifact.findUnique({
+    if (kind === 'ARTIFACT') {
+      const item = await this.prisma.artifact.findUnique({
         where: { id: targetId },
-        select: { projectId: true, sha256: true, byteLength: true, mediaType: true },
+        select: {
+          projectId: true,
+          sha256: true,
+          byteLength: true,
+          mediaType: true,
+          artifactSet: { select: { snapshotId: true } },
+        },
       });
+      if (!item) return null;
+      const { artifactSet, ...scope } = item;
+      return item.mediaType === PROTOTYPE_MEDIA_TYPE
+        ? {
+            ...scope,
+            knowledgeBaseId: await prototypeKnowledgeBaseId(
+              this.prisma,
+              item.projectId,
+              artifactSet.snapshotId,
+            ),
+          }
+        : scope;
+    }
     const resource = await this.prisma.rolePackageResource.findUnique({
       where: { id: targetId },
       select: {

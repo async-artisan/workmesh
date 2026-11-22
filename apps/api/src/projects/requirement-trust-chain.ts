@@ -304,6 +304,36 @@ export function buildRequirementTrustChain(
   const reviews = data.reviews.filter(
     (review) => !review.documentRevisionId || readableRevisions.has(review.documentRevisionId),
   );
+  const tasksById = new Map(data.tasks.map((task) => [task.id, task]));
+  const setsById = new Map(data.sets.map((set) => [set.id, set]));
+  const snapshotsById = new Map(data.snapshots.map((snapshot) => [snapshot.id, snapshot]));
+  const definitionsById = new Map(data.definitions.map((item) => [item.id, item.definition]));
+  const exactReviewsBySet = new Map<string, TrustReview[]>();
+  const exactReviewIds = new Set<string>();
+  for (const review of reviews) {
+    if (!review.artifactSetId || review.documentRevisionId || !review.taskId) continue;
+    const set = setsById.get(review.artifactSetId);
+    const task = tasksById.get(review.taskId);
+    if (
+      !set ||
+      !task ||
+      set.taskId !== task.id ||
+      set.taskGeneration !== review.taskGeneration ||
+      !set.manifestDigest ||
+      set.manifestDigest !== review.subjectDigest ||
+      review.kind !==
+        acceptanceReviewKindOf(definitionsById.get(set.workflowDefinitionRevisionId), task.stepKey)
+    )
+      continue;
+    const exact = exactReviewsBySet.get(set.id) ?? [];
+    exact.push(review);
+    exactReviewsBySet.set(set.id, exact);
+    exactReviewIds.add(review.id);
+  }
+  const reviewForDelivery = (setId: string) => {
+    const exact = exactReviewsBySet.get(setId) ?? [];
+    return exact.find(approved) ?? exact.find((review) => review.status === 'OPEN') ?? exact[0];
+  };
   const timeline: RequirementTrustEvent[] = [];
   const gaps: RequirementTrustGap[] = [];
   const visibility =
@@ -362,16 +392,17 @@ export function buildRequirementTrustChain(
       };
     },
   );
+  const currentBaseline = (kind: 'UNDERSTANDING' | 'PRD') =>
+    baselines.find((baseline) => baseline.kind === kind && baseline.state === 'CURRENT');
   const taskViews: RequirementTrustChain['tasks'] = data.tasks.map((task) => {
     const stepLabel =
       workflowStepDisplayNameOf(
-        data.definitions.find((item) => item.id === task.instance.definitionRevisionId)?.definition,
+        definitionsById.get(task.instance.definitionRevisionId ?? ''),
         task.stepKey,
       ) ?? task.stepKey;
-    const set = data.sets.find(
-      (item) => item.id === task.currentArtifactSetId && item.taskId === task.id,
-    );
-    const snapshot = set ? data.snapshots.find((item) => item.id === set.snapshotId) : undefined;
+    const recordedSet = setsById.get(task.currentArtifactSetId ?? '');
+    const set = recordedSet?.taskId === task.id ? recordedSet : undefined;
+    const snapshot = set ? snapshotsById.get(set.snapshotId) : undefined;
     const result: RequirementTrustChain['tasks'][number] = {
       taskId: task.id,
       taskGeneration: task.generation,
@@ -409,25 +440,11 @@ export function buildRequirementTrustChain(
         !snapshotIdentityMatches(snapshot)
       )
         add('SNAPSHOT_STALE');
-      const review = reviews.find(
-        (item) =>
-          item.taskId === task.id &&
-          item.taskGeneration === task.generation &&
-          item.artifactSetId === set.id &&
-          item.kind ===
-            (stepOf(data, task)?.kind === 'RELEASE' ? 'RELEASE_ACCEPTANCE' : 'TASK_ACCEPTANCE') &&
-          item.subjectDigest === set.manifestDigest &&
-          approved(item),
-      );
-      result.reviewId =
-        review?.id ??
-        reviews.find(
-          (item) =>
-            item.taskId === task.id &&
-            item.taskGeneration === task.generation &&
-            item.artifactSetId === set.id,
-        )?.id ??
-        null;
+      const exact = result.gapCodes.includes('DELIVERY_STALE')
+        ? undefined
+        : reviewForDelivery(set.id);
+      result.reviewId = exact?.id ?? null;
+      const review = exact && approved(exact) ? exact : undefined;
       if (!review) add('APPROVAL_MISSING');
       else if (!signed(review)) add('SIGNATURE_UNRECORDED');
       if (snapshot) {
@@ -463,7 +480,7 @@ export function buildRequirementTrustChain(
   });
   const activeTasks = taskViews.filter((task) => task.state !== 'RETIRED');
   if (!activeTasks.length) gaps.push({ code: 'WORKFLOW_MISSING' });
-  const prd = baselines.find((item) => item.kind === 'PRD' && item.state === 'CURRENT');
+  const prd = currentBaseline('PRD');
   const acceptanceRaw = documents
     .flatMap((doc) => doc.revisions)
     .find((rev) => rev.id === prd?.revisionId)?.acceptance;
@@ -531,9 +548,18 @@ export function buildRequirementTrustChain(
         });
       }
     }
+  const taskViewsById = new Map(taskViews.map((task) => [task.taskId, task]));
   for (const set of data.sets) {
-    const current = taskViews.find((task) => task.taskId === set.taskId);
+    const current = taskViewsById.get(set.taskId);
     const submittedBy = actor(set.createdByStamp);
+    const review = reviewForDelivery(set.id);
+    const snapshot = snapshotsById.get(set.snapshotId);
+    const snapshotMatchesDelivery =
+      snapshot &&
+      snapshot.taskId === set.taskId &&
+      snapshot.taskGeneration === set.taskGeneration &&
+      snapshot.requirementId === data.requirement.id &&
+      snapshot.workflowDefinitionRevisionId === set.workflowDefinitionRevisionId;
     timeline.push({
       id: `delivery:${set.id}`,
       kind: 'DELIVERY',
@@ -555,16 +581,17 @@ export function buildRequirementTrustChain(
       taskId: set.taskId,
       taskGeneration: set.taskGeneration,
       artifactSetId: set.id,
-      ...(data.snapshots.find((s) => s.id === set.snapshotId)
-        ? {
-            requirementGeneration: data.snapshots.find((s) => s.id === set.snapshotId)!
-              .requirementGeneration,
-          }
-        : {}),
+      delivery: {
+        snapshotId: set.snapshotId,
+        workflowDefinitionRevisionId: set.workflowDefinitionRevisionId,
+        manifestDigest: set.manifestDigest,
+      },
+      ...(review ? { reviewId: review.id } : {}),
+      ...(snapshotMatchesDelivery ? { requirementGeneration: snapshot.requirementGeneration } : {}),
     });
   }
   for (const review of reviews) {
-    const task = taskViews.find((item) => item.taskId === review.taskId);
+    const task = taskViewsById.get(review.taskId ?? '');
     let applicability: RequirementTrustEvent['applicability'] = 'UNKNOWN';
     if (review.documentRevisionId && !review.artifactSetId) {
       const document = documents.find((item) =>
@@ -588,33 +615,14 @@ export function buildRequirementTrustChain(
         )
           ? 'CURRENT'
           : 'HISTORICAL';
-    } else if (review.artifactSetId && !review.documentRevisionId) {
-      const set = data.sets.find((item) => item.id === review.artifactSetId);
-      const subjectTask = data.tasks.find((item) => item.id === review.taskId);
-      const definition =
-        set &&
-        data.definitions.find((item) => item.id === set.workflowDefinitionRevisionId)?.definition;
-      const expectedKind = subjectTask
-        ? acceptanceReviewKindOf(definition, subjectTask.stepKey)
-        : null;
-      if (
-        set &&
-        subjectTask &&
-        task &&
-        set.taskId === subjectTask.id &&
-        set.taskGeneration === review.taskGeneration &&
-        review.subjectDigest &&
-        review.subjectDigest === set.manifestDigest &&
-        review.kind === expectedKind
-      )
-        applicability =
-          task.artifactSetId === set.id &&
-          task.taskGeneration === review.taskGeneration &&
-          task.state !== 'RETIRED' &&
-          task.state !== 'STALE'
-            ? 'CURRENT'
-            : 'HISTORICAL';
-    }
+    } else if (task && exactReviewIds.has(review.id))
+      applicability =
+        task.artifactSetId === review.artifactSetId &&
+        task.taskGeneration === review.taskGeneration &&
+        task.state !== 'RETIRED' &&
+        task.state !== 'STALE'
+          ? 'CURRENT'
+          : 'HISTORICAL';
     const label =
       task?.stepLabel ??
       documents.flatMap((doc) => doc.revisions).find((rev) => rev.id === review.documentRevisionId)
@@ -685,6 +693,12 @@ export function buildRequirementTrustChain(
   return {
     scope: 'FORMAL_FACT_CHAIN',
     checkedAt: checkedAt.toISOString(),
+    subject: {
+      requirementId: data.requirement.id,
+      requirementGeneration: data.requirement.generation,
+      currentUnderstandingRevisionId: currentBaseline('UNDERSTANDING')?.revisionId ?? null,
+      currentPrdRevisionId: prd?.revisionId ?? null,
+    },
     requirementGeneration: data.requirement.generation,
     status:
       visibility === 'PARTIAL' || baselines.some((item) => item.state === 'UNAVAILABLE')

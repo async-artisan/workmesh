@@ -46,10 +46,12 @@ function decodePath(pathname) {
 
 function resolveFile(base, realBase, decodedPath) {
   const candidate = resolve(base, `.${decodedPath}`);
-  if (!isWithin(base, candidate) || !existsSync(candidate)) return { invalid: !isWithin(base, candidate), file: null };
+  if (!isWithin(base, candidate) || !existsSync(candidate))
+    return { invalid: !isWithin(base, candidate), file: null };
   try {
     const actual = realpathSync(candidate);
-    if (!isWithin(realBase, actual) || !statSync(actual).isFile()) return { invalid: !isWithin(realBase, actual), file: null };
+    if (!isWithin(realBase, actual) || !statSync(actual).isFile())
+      return { invalid: !isWithin(realBase, actual), file: null };
     return { invalid: false, file: actual };
   } catch {
     return { invalid: false, file: null };
@@ -61,11 +63,32 @@ function badRequest(response) {
   response.end('Malformed URL encoding');
 }
 
+function contentDispositionFor(file) {
+  const name = file.split(/[\\/]/).pop() || 'download';
+  const fallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\\r\n]/g, '_') || 'download';
+  let encoded;
+  try {
+    encoded = encodeURIComponent(name).replace(
+      /['()*]/g,
+      (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+  } catch {
+    encoded = encodeURIComponent(fallback);
+  }
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
 createServer((request, response) => {
   const pathname = request.url ?? '/';
   if (pathname === '/api' || pathname.startsWith('/api/')) {
     const proxy = proxyRequest(
-      { hostname: apiHost, port: apiPort, path: pathname, method: request.method, headers: request.headers },
+      {
+        hostname: apiHost,
+        port: apiPort,
+        path: pathname,
+        method: request.method,
+        headers: request.headers,
+      },
       (upstream) => {
         response.writeHead(upstream.statusCode ?? 502, upstream.headers);
         upstream.pipe(response);
@@ -86,26 +109,50 @@ createServer((request, response) => {
   }
   if (decoded === '/download' || decoded === '/download/') {
     const page = resolveFile(downloadsRoot, realDownloadsRoot, '/index.html');
-    if (page.file === null) { response.writeHead(404); response.end('Download page unavailable'); return; }
+    if (page.file === null) {
+      response.writeHead(404);
+      response.end('Download page unavailable');
+      return;
+    }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    createReadStream(page.file).on('error', () => response.end()).pipe(response);
+    createReadStream(page.file)
+      .on('error', () => response.end())
+      .pipe(response);
     return;
   }
   if (decoded.startsWith('/download/')) {
     const result = resolveFile(downloadsRoot, realDownloadsRoot, decoded.slice('/download'.length));
-    if (result.invalid || result.file === null) { response.writeHead(404); response.end('Not found'); return; }
+    if (result.invalid || result.file === null) {
+      response.writeHead(404);
+      response.end('Not found');
+      return;
+    }
     response.setHeader('Content-Type', 'application/octet-stream');
-    response.setHeader('Content-Disposition', `attachment; filename="${result.file.split(/[\\/]/).pop()}"`);
-    createReadStream(result.file).on('error', () => response.end()).pipe(response);
+    response.setHeader('Content-Disposition', contentDispositionFor(result.file));
+    createReadStream(result.file)
+      .on('error', () => response.end())
+      .pipe(response);
     return;
   }
 
   const result = resolveFile(root, realRoot, decoded);
-  if (result.invalid) { response.writeHead(404); response.end('Not found'); return; }
+  if (result.invalid) {
+    response.writeHead(404);
+    response.end('Not found');
+    return;
+  }
   const file = result.file ?? indexFile;
-  response.setHeader('Cache-Control', file === indexFile ? 'no-cache' : 'public, max-age=31536000, immutable');
-  response.setHeader('Content-Type', mime[extname(file).toLowerCase()] ?? 'application/octet-stream');
-  createReadStream(file).on('error', () => response.end()).pipe(response);
+  response.setHeader(
+    'Cache-Control',
+    file === indexFile ? 'no-cache' : 'public, max-age=31536000, immutable',
+  );
+  response.setHeader(
+    'Content-Type',
+    mime[extname(file).toLowerCase()] ?? 'application/octet-stream',
+  );
+  createReadStream(file)
+    .on('error', () => response.end())
+    .pipe(response);
 }).listen(port, host, () => {
   console.log(`WorkMesh Web listening on http://${host}:${port}`);
 });

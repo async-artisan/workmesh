@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProjectDetail } from './ProjectDetail';
 import { setCsrfToken } from '../api/client';
+import { useAuthStore } from '../store/auth';
 import { envelope, methodOf, mockFetch, pathOf } from '../test-utils';
 
 const project = {
@@ -78,6 +79,7 @@ describe('ProjectDetail（项目详情）', () => {
 
   afterEach(() => {
     setCsrfToken(null);
+    useAuthStore.getState().clearAuth();
     localStorage.clear();
   });
 
@@ -106,6 +108,49 @@ describe('ProjectDetail（项目详情）', () => {
     fireEvent.click(screen.getByRole('tab', { name: '代码仓库' }));
     expect(await screen.findByText('还没有登记代码仓库')).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: '登记仓库' }).length).toBeGreaterThan(0);
+  });
+
+  it('在负责人概览中列出阻塞责任、已知等待时间和精确的下游入口', async () => {
+    useAuthStore.getState().setSession({ id: member.id, email: member.email });
+    const base = handler();
+    mockFetch((url, init) => {
+      if (pathOf(url) !== '/api/v1/workbench/projects/p1/blockers') return base(url, init);
+      return {
+        status: 200,
+        body: envelope({
+          projectId: 'p1',
+          checkedAt: '2026-11-22T04:00:00Z',
+          nextCursor: null,
+          items: [
+            {
+              taskId: 'design',
+              step: '原型',
+              responsibleUser: 'ui@example.test',
+              requirement: { code: 'DEMO-5', title: '上传' },
+              reason: 'CLARIFICATION_PENDING',
+              targetId: 'question',
+              since: '2026-11-22T01:00:00Z',
+              waitingSlots: [],
+              downstream: { total: 1, examples: [{ taskId: 'build', step: '实现' }] },
+            },
+          ],
+        }),
+      };
+    });
+    renderDetail();
+    const panel = within(await screen.findByRole('region', { name: '项目阻塞与待推进' }));
+    expect(
+      await panel.findByText(/等待澄清答复 · 已等待 3 小时 · 任务责任人：ui@example.test/),
+    ).toBeInTheDocument();
+    expect(panel.getByText('由项目负责人或管理员答复。')).toBeInTheDocument();
+    expect(panel.getByRole('link', { name: '打开待答复澄清' })).toHaveAttribute(
+      'href',
+      '/requirements/DEMO-5?projectId=p1&tab=tasks&taskId=design&clarificationId=question',
+    );
+    expect(panel.getByRole('link', { name: '实现' })).toHaveAttribute(
+      'href',
+      '/requirements/DEMO-5?projectId=p1&tab=tasks&taskId=build',
+    );
   });
 
   it('项目不存在时显示可重试的错误态', async () => {

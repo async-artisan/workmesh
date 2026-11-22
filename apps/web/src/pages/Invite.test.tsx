@@ -31,6 +31,7 @@ function handler(
     accept?: { status: number; body: unknown };
     join?: { status: number; body: unknown };
     session?: () => unknown;
+    workbench?: unknown;
   } = {},
 ) {
   return (url: string, init: RequestInit) => {
@@ -43,6 +44,10 @@ function handler(
       };
     if (path === '/api/v1/invitations/tok-1' && method === 'GET')
       return { status: 200, body: envelope(overrides.view ?? view) };
+    if (path === '/api/v1/workbench' && method === 'GET')
+      return { status: 200, body: envelope(overrides.workbench ?? { reviews: [] }) };
+    if (path === '/api/v1/projects' && method === 'GET')
+      return { status: 200, body: envelope([view.project]) };
     if (path === '/api/v1/invitations/tok-1/accept' && method === 'POST')
       return (
         overrides.accept ?? {
@@ -80,17 +85,33 @@ function renderInvite() {
     <MemoryRouter initialEntries={['/invite/tok-1']}>
       <Routes>
         <Route path="/invite/:token" element={<Invite />} />
-        <Route path="/" element={<div>工作台首页</div>} />
+        <Route path="/" element={<WorkspaceProbe label="工作台首页" />} />
         <Route path="/login" element={<LoginProbe />} />
         <Route path="/workspace" element={<WorkspaceProbe />} />
+        <Route path="/reviews/:reviewId" element={<ReviewProbe />} />
       </Routes>
     </MemoryRouter>,
   );
 }
 
-function WorkspaceProbe() {
+function ReviewProbe() {
   const location = useLocation();
-  return <p>项目接入页{location.search}</p>;
+  return (
+    <p>
+      {location.pathname}
+      {location.search}
+    </p>
+  );
+}
+
+function WorkspaceProbe({ label = '项目接入页' }: { label?: string }) {
+  const location = useLocation();
+  return (
+    <p>
+      {label}
+      {location.search}
+    </p>
+  );
 }
 
 describe('Invite（邀请接受页）', () => {
@@ -138,7 +159,7 @@ describe('Invite（邀请接受页）', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '进入工作台' }));
-    expect(await screen.findByText('工作台首页')).toBeInTheDocument();
+    expect(await screen.findByText('工作台首页?projectId=p1')).toBeInTheDocument();
   });
 
   it('真实 409 已注册邮箱显示专属提示、登录入口并保留邀请路径', async () => {
@@ -312,7 +333,48 @@ describe('Invite（邀请接受页）', () => {
     );
     expect(joinCall).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '配置本地 Agent 接入' }));
-    expect(await screen.findByText('项目接入页?projectId=p1')).toBeInTheDocument();
+    expect(await screen.findByText('项目接入页?projectId=p1&onboarding=1')).toBeInTheDocument();
+  });
+
+  it('只从受邀项目选当前本人可决定的评审，不要求配置本机', async () => {
+    const user = { id: 'u-reviewer', email: 'reviewer@example.test' };
+    useAuthStore.getState().setSession(user);
+    const slot = { viewerCanDecide: true, decided: false };
+    mockFetch(
+      handler({
+        session: () => ({ ...anonymousSession, authenticated: true, user }),
+        workbench: {
+          reviews: [
+            {
+              reviewId: 'other-project',
+              projectId: 'p2',
+              status: 'OPEN',
+              slots: [slot],
+              ageSeconds: 300,
+            },
+            {
+              reviewId: 'closed',
+              projectId: 'p1',
+              status: 'APPROVED',
+              slots: [slot],
+              ageSeconds: 200,
+            },
+            {
+              reviewId: 'teammate',
+              projectId: 'p1',
+              status: 'OPEN',
+              slots: [{ ...slot, viewerCanDecide: false }],
+              ageSeconds: 100,
+            },
+            { reviewId: 'mine', projectId: 'p1', status: 'OPEN', slots: [slot], ageSeconds: 10 },
+          ],
+        },
+      }),
+    );
+    renderInvite();
+    fireEvent.click(await screen.findByRole('button', { name: '接受邀请' }));
+    fireEvent.click(await screen.findByRole('button', { name: '打开我的首个待评审' }));
+    expect(await screen.findByText('/reviews/mine?projectId=p1')).toBeInTheDocument();
   });
 
   it('过期邀请直接提示，不显示接受表单', async () => {

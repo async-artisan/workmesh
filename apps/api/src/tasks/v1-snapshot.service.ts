@@ -1024,7 +1024,11 @@ export class V1SnapshotService {
     if (
       !scope ||
       scope.sha256 !== sha256 ||
-      (scope.projectId !== projectId && !(kind === 'ROLE_RESOURCE' && scope.projectId === null))
+      (scope.projectId !== projectId && !(kind === 'ROLE_RESOURCE' && scope.projectId === null)) ||
+      (scope.knowledgeBaseId !== undefined &&
+        (!scope.knowledgeBaseId ||
+          !(await this.authorization.resolveKnowledgeAccess(principal, scope.knowledgeBaseId))
+            .canRead))
     )
       throw new WorkmeshError(
         V1_ERROR_CODES.RESOURCE_NOT_FOUND,

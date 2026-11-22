@@ -1,3 +1,4 @@
+import type { ReviewReworkContext } from '@workmesh/shared';
 import { apiRequest } from './client';
 
 export interface DiscussionReviewSource {
@@ -49,6 +50,8 @@ function query(cursor?: string) {
   return cursor ? `?${new URLSearchParams({ cursor })}` : '';
 }
 export const reviewDiscussionApi = {
+  reworkContext: (reviewId: string, signal: AbortSignal) =>
+    apiRequest<ReviewReworkContext | null>(`${path(reviewId)}/rework-context`, { signal }),
   list: (reviewId: string, cursor?: string) =>
     apiRequest<DiscussionPage>(`${path(reviewId)}${query(cursor)}`),
   entries: (reviewId: string, discussionId: string, cursor?: string) =>

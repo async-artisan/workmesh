@@ -41,6 +41,40 @@
 - [ ] 未配置 key 时，模型选择下拉禁用并提示"请先配置 key"
 ```
 
+## 从本地理解稿生成待评审 PRD
+
+用 `product update --request <id> --understanding @understanding.json` 更新理解稿。简单需求可以不配置 `prdReview`，沿用原草稿；需要评审多个场景或明确记录风险时，按实际情况写入结构：
+
+```json
+{
+  "acceptance": [
+    { "key": "import-ok", "text": "上传合法 CSV 后显示已导入的行数", "verification": "DEMO" },
+    { "key": "import-limit", "text": "超过 1000 行时拒绝整批，不写入数据", "verification": "TEST" }
+  ],
+  "prdReview": {
+    "scenarios": [
+      {
+        "priority": "P1",
+        "title": "批量导入",
+        "flow": "选择合法 CSV 并提交，查看结果",
+        "acceptanceKeys": ["import-ok"]
+      }
+    ],
+    "risks": [
+      {
+        "kind": "BOUNDARY",
+        "text": "每批最多 1000 行，超限不执行部分导入",
+        "acceptanceKeys": ["import-limit"]
+      }
+    ]
+  }
+}
+```
+
+- 场景按 `P1 / P2 / P3` 输出，同优先级保持输入顺序。每个场景写清用户所做的事和可观察结果；每项风险描述一个适用的约束或失败情形。`risks` 可省略；支持 `BOUNDARY`（边界）、`EXCEPTION`（异常）、`NON_FUNCTIONAL`（非功能要求）和 `DEPENDENCY`（外部依赖），只为填写的类别生成章节。
+- 场景与风险的 `acceptanceKeys` 只能引用已有验收条款；每条正式验收至少被一个场景或风险引用。验收本身仍只有 `key / text / verification`，不在风险结构维护第二份成功标准。CLI 检查结构与引用，不判断是否漏掉业务风险。
+- 运行 `product confirm` 后执行 `product draft --json`；从 `data.file` 取正文，从 `data.acceptance` 取候选所需的验收 JSON 数组。改动理解稿会使旧确认失效，需要重新确认和出稿，先前文件保留。设 `prdReview: null` 可回到普通草稿。
+
 ## 正式提交边界
 
 prd.md 是本地 Product Agent 生成的正文。正式 PRD 必须通过 workmesh candidate --kind PRD 提交为 DocumentRevision 候选，并携带已确认的 Understanding 基线、deliveryScope 和 acceptance。候选会自动创建 PRD_PUBLICATION 评审请求，只有 Web 上的 HUMAN 评审全部批准后才会发布。

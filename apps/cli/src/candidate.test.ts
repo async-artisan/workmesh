@@ -124,4 +124,10 @@ describe('buildCandidate', () => {
       code: 'LOCAL_INPUT_INVALID',
     });
   });
+
+  it('rejects duplicate input fields instead of using the last value', async () => {
+    await expect(
+      parseCandidateJson('{"prdReview":{"scenarios":[],"scenarios":[]}}', '--understanding'),
+    ).rejects.toMatchObject({ code: 'LOCAL_INPUT_INVALID' });
+  });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowRight, RefreshCw } from 'lucide-react';
+import type { WorkbenchTaskFollowup } from '@workmesh/shared';
 import { formatApiError } from '../api/client';
 import {
   activityApi,
@@ -39,8 +40,9 @@ import {
 } from '../lib/workbenchAttention';
 import { useProjectStore } from '../store/project';
 import '../styles/workbench-actions.css';
+import { canDecideWorkbenchReview, personalWorkbenchTasks } from '../lib/notificationDisplay';
 
-type Tab = 'all' | 'signOffs' | 'approvals' | 'changes' | 'ready';
+type Tab = (typeof TAB_KEYS)[number];
 type SortKey = 'oldest' | 'newest' | 'project' | 'type' | 'impact';
 
 /**
@@ -56,16 +58,26 @@ const ROLE_PREF_KEY = 'workmesh.workbench.role';
 const FILTER_CHANGED_NOTICE = '筛选已变化，已清除之前的选择。';
 const SNAPSHOT_CHANGED_NOTICE = '列表已更新，已移除不再存在的选中项。';
 
-const TAB_KEYS: Tab[] = ['all', 'signOffs', 'approvals', 'changes', 'ready'];
+const TAB_KEYS = [
+  'all',
+  'signOffs',
+  'approvals',
+  'changes',
+  'ready',
+  'followups',
+  'waiting',
+  'team',
+] as const;
 
 function isTab(value: string | null): value is Tab {
-  return value !== null && (TAB_KEYS as string[]).includes(value);
+  return TAB_KEYS.some((key) => key === value);
 }
 
 type WorkbenchItem =
   | { type: 'review'; data: WorkbenchReviewItem }
   | { type: 'change'; data: WorkbenchChangeItem }
-  | { type: 'ready'; data: WorkbenchReadyTaskItem };
+  | { type: 'ready'; data: WorkbenchReadyTaskItem }
+  | { type: 'followup'; data: WorkbenchTaskFollowup };
 
 const TAB_LABELS: Record<Tab, string> = {
   all: '全部',
@@ -73,6 +85,9 @@ const TAB_LABELS: Record<Tab, string> = {
   approvals: '待审批',
   changes: '待确认变更',
   ready: '待领取',
+  followups: '澄清与返修',
+  waiting: '我在等',
+  team: '团队就绪',
 };
 
 function isSignOffKind(kind: string): boolean {
@@ -81,7 +96,8 @@ function isSignOffKind(kind: string): boolean {
 
 function itemRoleKeys(item: WorkbenchItem): string[] {
   if (item.type === 'review') return item.data.role ? [item.data.role.key] : [];
-  if (item.type === 'ready') return item.data.role ? [item.data.role.key] : [];
+  if (item.type === 'ready' || item.type === 'followup')
+    return item.data.role ? [item.data.role.key] : [];
   return item.data.pendingRoles.map((role) => role.key);
 }
 
@@ -102,13 +118,17 @@ function itemSearchText(item: WorkbenchItem): string {
       item.data.responsibleUser?.email ?? '',
     );
   if (item.type === 'change') parts.push(item.data.changedFields.join(' '));
+  if (item.type === 'followup')
+    parts.push(item.data.role.title, item.data.stepKey, followupAction(item.data));
   return parts.join(' ').toLowerCase();
 }
 
-function itemRequirementPath(item: WorkbenchItem): string | null {
+function itemRequirementPath(item: WorkbenchItem, tabOverride?: 'trace'): string | null {
   const code = item.data.requirement?.code;
   if (!code) return null;
-  const tab = item.type === 'review' ? 'tasks' : item.type === 'change' ? 'changes' : 'overview';
+  const tab =
+    tabOverride ??
+    (item.type === 'review' ? 'tasks' : item.type === 'change' ? 'changes' : 'overview');
   const task = item.type === 'ready' ? `&taskId=${encodeURIComponent(item.data.taskId)}` : '';
   return `/requirements/${encodeURIComponent(code)}?tab=${tab}${task}&projectId=${encodeURIComponent(item.data.projectId)}`;
 }
@@ -117,6 +137,22 @@ function itemRank(item: WorkbenchItem): number {
   if (item.type === 'review') return isSignOffKind(item.data.kind) ? 0 : 2;
   if (item.type === 'change') return 1;
   return 3;
+}
+
+function followupAction(item: WorkbenchTaskFollowup): string {
+  if (item.kind === 'REVIEW_WAIT') return '等评审决定';
+  if (item.kind === 'REWORK') return item.actionable ? '处理返修' : '返修 · 等待开工条件';
+  if (!item.actionable) return item.deferred ? '等管理员确认延期澄清' : '等管理员答复';
+  return item.deferred ? '处理延期澄清' : '答复澄清';
+}
+
+function followupPath(item: WorkbenchTaskFollowup): string {
+  const project = encodeURIComponent(item.projectId);
+  if (item.kind === 'REVIEW_WAIT')
+    return `/reviews/${encodeURIComponent(item.targetId)}?projectId=${project}`;
+  const focus =
+    item.kind === 'CLARIFICATION' ? `&clarificationId=${encodeURIComponent(item.targetId)}` : '';
+  return `/requirements/${encodeURIComponent(item.requirement.code)}?projectId=${project}&tab=tasks&taskId=${encodeURIComponent(item.taskId)}${focus}`;
 }
 
 function ageLabel(seconds: number | null): string {
@@ -178,16 +214,26 @@ export function Workbench() {
 
 function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: string) => void }) {
   const navigate = useNavigate();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const { projects } = useProjectContext();
   const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
   const [dataState, setDataState] = useState<WorkbenchDataState>('loading');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<Tab>(
-    isTab(params.get('type')) ? (params.get('type') as Tab) : 'all',
-  );
+  const type = params.get('type');
+  const tab = isTab(type) ? type : 'all';
+  function setTab(next: Tab) {
+    setParams(
+      (current) => {
+        const value = new URLSearchParams(current);
+        if (next === 'all') value.delete('type');
+        else value.set('type', next);
+        return value;
+      },
+      { replace: true },
+    );
+  }
   const [query, setQuery] = useState('');
   const [reasonFilter, setReasonFilter] = useState<WorkbenchReasonFilter>('');
   const [roleFilter, setRoleFilter] = useState(() => {
@@ -322,7 +368,6 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
 
   /** 页签键盘操作：左右方向键切换、Home/End 跳首尾（roving tabindex）。 */
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const TAB_KEYS: Tab[] = ['all', 'signOffs', 'approvals', 'changes', 'ready'];
 
   function onTabKeyDown(event: { key: string; preventDefault: () => void }) {
     const index = TAB_KEYS.indexOf(tab);
@@ -378,28 +423,36 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
     (!roleFilter || itemRoleKeys(item).includes(roleFilter)) &&
     (!reasonFilter ||
       (item.type === 'review' && workbenchReviewMatchesReason(item.data, reasonFilter)));
-  const signOffReviews = (snapshot?.reviews ?? []).filter(
+  const ownReviews = (snapshot?.reviews ?? []).filter(canDecideWorkbenchReview);
+  const ownTasks = useMemo(
+    () => (snapshot ? personalWorkbenchTasks(snapshot) : { ready: [], followups: [] }),
+    [snapshot],
+  );
+  const signOffReviews = ownReviews.filter(
     (review) => isSignOffKind(review.kind) && matchesFilters({ type: 'review', data: review }),
   );
-  const approvalReviews = (snapshot?.reviews ?? []).filter(
+  const approvalReviews = ownReviews.filter(
     (review) => !isSignOffKind(review.kind) && matchesFilters({ type: 'review', data: review }),
   );
   const filteredChanges = (snapshot?.changes ?? []).filter((data) =>
     matchesFilters({ type: 'change', data }),
   );
-  const filteredReady = (snapshot?.readyTasks ?? []).filter((data) =>
-    matchesFilters({ type: 'ready', data }),
+  const filteredReady = ownTasks.ready.filter((data) => matchesFilters({ type: 'ready', data }));
+  const filteredFollowups = ownTasks.followups.filter((data) =>
+    matchesFilters({ type: 'followup', data }),
   );
   const counts = {
     signOffs: signOffReviews.length,
     approvals: approvalReviews.length,
     changes: filteredChanges.length,
     readyTasks: filteredReady.length,
+    followups: filteredFollowups.length,
     total:
       signOffReviews.length +
       approvalReviews.length +
       filteredChanges.length +
-      filteredReady.length,
+      filteredReady.length +
+      filteredFollowups.length,
   };
 
   const roleOptions = useMemo(() => {
@@ -408,6 +461,7 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
       if (review.role) map.set(review.role.key, review.role.title);
     for (const task of snapshot?.readyTasks ?? [])
       if (task.role) map.set(task.role.key, task.role.title);
+    for (const task of snapshot?.followups ?? []) map.set(task.role.key, task.role.title);
     for (const change of snapshot?.changes ?? [])
       for (const role of change.pendingRoles) map.set(role.key, role.title);
     return [...map.entries()]
@@ -417,16 +471,25 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
 
   const items = useMemo<WorkbenchItem[]>(() => {
     if (!snapshot) return [];
-    const reviewItems = snapshot.reviews.map((data) => ({ type: 'review' as const, data }));
+    const reviewItems = snapshot.reviews
+      .filter(canDecideWorkbenchReview)
+      .map((data) => ({ type: 'review' as const, data }));
     const changeItems = snapshot.changes.map((data) => ({ type: 'change' as const, data }));
-    const readyItems = snapshot.readyTasks.map((data) => ({ type: 'ready' as const, data }));
+    const readyItems = ownTasks.ready.map((data) => ({ type: 'ready' as const, data }));
+    const followupItems = ownTasks.followups.map((data) => ({ type: 'followup' as const, data }));
     let base: WorkbenchItem[];
     if (tab === 'signOffs') base = reviewItems.filter((item) => isSignOffKind(item.data.kind));
     else if (tab === 'approvals')
       base = reviewItems.filter((item) => !isSignOffKind(item.data.kind));
     else if (tab === 'changes') base = changeItems;
     else if (tab === 'ready') base = readyItems;
-    else base = [...reviewItems, ...changeItems, ...readyItems];
+    else if (tab === 'followups') base = followupItems;
+    else if (tab === 'waiting')
+      base = (snapshot.followups ?? [])
+        .filter((item) => !item.actionable)
+        .map((data) => ({ type: 'followup', data }));
+    else if (tab === 'team') base = snapshot.readyTasks.map((data) => ({ type: 'ready', data }));
+    else base = [...reviewItems, ...changeItems, ...readyItems, ...followupItems];
 
     const text = query.trim().toLowerCase();
     const filtered = base.filter((item) => {
@@ -443,7 +506,8 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
     const ageOf = (item: WorkbenchItem) => item.data.ageSeconds ?? -1;
     return [...filtered].sort((a, b) => {
       if (sort === 'impact') {
-        const impactOf = (item: WorkbenchItem) => item.data.dependencyImpact;
+        const impactOf = (item: WorkbenchItem) =>
+          item.type === 'followup' ? undefined : item.data.dependencyImpact;
         const left = impactOf(a);
         const right = impactOf(b);
         const score = (value: typeof left) =>
@@ -459,7 +523,7 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
       // "按项目"的组顺序在 groups 里排；组内仍按最久未处理。
       return ageOf(b) - ageOf(a);
     });
-  }, [snapshot, tab, query, roleFilter, reasonFilter, sort]);
+  }, [snapshot, ownTasks, tab, query, roleFilter, reasonFilter, sort]);
 
   const visibleActivity = scope ? activity.filter((item) => item.projectId === scope) : activity;
 
@@ -485,9 +549,17 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
     query.trim() !== '' || roleFilter !== '' || reasonFilter !== '' || tab !== 'all';
   const coverageStatus = workbenchCoverageStatus(snapshot?.coverage);
   /** 逾期审批置顶：到期未决定，跨项目按 dueAt 升序；旧响应缺字段时按空数组处理。 */
-  const overdueApprovals = [...(snapshot?.overdueApprovals ?? [])].sort(
-    (a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt),
-  );
+  const overdueApprovals = (snapshot?.overdueApprovals ?? [])
+    .filter((overdue) =>
+      ownReviews.some(
+        (review) =>
+          review.reviewId === overdue.reviewId &&
+          review.slots.some(
+            (slot) => slot.id === overdue.slotId && slot.viewerCanDecide && !slot.decided,
+          ),
+      ),
+    )
+    .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
   const oldest = <T extends { ageSeconds: number | null }>(values: T[]): T | undefined =>
     [...values].sort((a, b) => (b.ageSeconds ?? -1) - (a.ageSeconds ?? -1))[0];
   const actions: Array<{
@@ -526,7 +598,7 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
     },
     {
       key: 'ready',
-      label: '前置任务已完成',
+      label: '本人可领取',
       count: filteredReady.length,
       age: oldest(filteredReady)?.ageSeconds ?? null,
       open: () => {
@@ -536,6 +608,16 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
             itemRequirementPath({ type: 'ready', data: item }) ??
               `/board?projectId=${encodeURIComponent(item.projectId)}`,
           );
+      },
+    },
+    {
+      key: 'followups',
+      label: '澄清与返修',
+      count: filteredFollowups.length,
+      age: oldest(filteredFollowups)?.ageSeconds ?? null,
+      open: () => {
+        const item = oldest(filteredFollowups);
+        if (item) navigate(followupPath(item));
       },
     },
   ];
@@ -584,6 +666,7 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
   function renderReview(review: WorkbenchReviewItem) {
     const item: WorkbenchItem = { type: 'review', data: review };
     const path = itemRequirementPath(item);
+    const tracePath = itemRequirementPath(item, 'trace');
     // 兼容旧服务端响应：多实例滚动发布期间字段可能缺失。
     const kinds = review.evidence.artifactKinds ?? [];
     const checks = review.evidence.checks ?? { total: 0, failed: 0 };
@@ -667,6 +750,7 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
               {checks.total ? ` · 提交报告检查 ${checks.total} 项` : ''}
               {checks.failed ? `（其中 ${checks.failed} 项报告失败）` : ''} · v{review.version}
             </div>
+            {tracePath && <Link to={tracePath}>查看需求信任链</Link>}
           </details>
         </div>
         <div className="wb-row-actions">
@@ -802,6 +886,32 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
   }
 
   function renderItem(item: WorkbenchItem) {
+    if (item.type === 'followup') {
+      const followup = item.data;
+      return (
+        <article className="wb-row" key={`${followup.kind}:${followup.targetId}`}>
+          <div>
+            <div className="wb-row-context">{requirementLabel(followup)}</div>
+            <p className="wb-row-detail">
+              {followup.role.title} · {labelFor(STEP_LABELS, followup.stepKey)} ·{' '}
+              {followupAction(followup)} · {ageLabel(followup.ageSeconds)}
+            </p>
+          </div>
+          <div className="wb-row-actions">
+            {followup.kind === 'REWORK' && (
+              <Link
+                to={`/reviews/${encodeURIComponent(followup.targetId)}?projectId=${encodeURIComponent(followup.projectId)}`}
+              >
+                查看退回意见
+              </Link>
+            )}
+            <Link className="ghost" to={followupPath(followup)}>
+              {followup.actionable ? followupAction(followup) : '查看等待详情'}
+            </Link>
+          </div>
+        </article>
+      );
+    }
     return item.type === 'review'
       ? renderReview(item.data)
       : item.type === 'change'
@@ -1195,38 +1305,48 @@ function WorkbenchScope({ scope, setScope }: { scope: string; setScope: (id: str
                   aria-label="待办类型"
                   onKeyDown={onTabKeyDown}
                 >
-                  {(['all', 'signOffs', 'approvals', 'changes', 'ready'] as Tab[]).map(
-                    (key, index) => (
-                      <button
-                        key={key}
-                        role="tab"
-                        id={`wb-tab-${key}`}
-                        aria-selected={tab === key}
-                        aria-controls="wb-tabpanel"
-                        tabIndex={tab === key ? 0 : -1}
-                        ref={(node) => {
-                          tabRefs.current[index] = node;
-                        }}
-                        className={`wb-tab${tab === key ? ' is-active' : ''}`}
-                        onClick={() => setTab(key)}
-                      >
-                        {TAB_LABELS[key]}
-                        <span>
-                          {countText(
-                            key === 'all'
-                              ? counts.total
-                              : key === 'signOffs'
-                                ? counts.signOffs
-                                : key === 'approvals'
-                                  ? counts.approvals
-                                  : key === 'changes'
-                                    ? counts.changes
-                                    : counts.readyTasks,
-                          )}
-                        </span>
-                      </button>
-                    ),
-                  )}
+                  {TAB_KEYS.map((key, index) => (
+                    <button
+                      key={key}
+                      role="tab"
+                      id={`wb-tab-${key}`}
+                      aria-selected={tab === key}
+                      aria-controls="wb-tabpanel"
+                      tabIndex={tab === key ? 0 : -1}
+                      ref={(node) => {
+                        tabRefs.current[index] = node;
+                      }}
+                      className={`wb-tab${tab === key ? ' is-active' : ''}`}
+                      onClick={() => setTab(key)}
+                    >
+                      {TAB_LABELS[key]}
+                      <span>
+                        {countText(
+                          key === 'all'
+                            ? counts.total
+                            : key === 'signOffs'
+                              ? counts.signOffs
+                              : key === 'approvals'
+                                ? counts.approvals
+                                : key === 'changes'
+                                  ? counts.changes
+                                  : key === 'ready'
+                                    ? counts.readyTasks
+                                    : key === 'followups'
+                                      ? counts.followups
+                                      : key === 'waiting'
+                                        ? (snapshot?.followups?.filter(
+                                            (data) =>
+                                              !data.actionable &&
+                                              matchesFilters({ type: 'followup', data }),
+                                          ).length ?? 0)
+                                        : (snapshot?.readyTasks.filter((data) =>
+                                            matchesFilters({ type: 'ready', data }),
+                                          ).length ?? 0),
+                        )}
+                      </span>
+                    </button>
+                  ))}
                 </div>
                 {updatedAt && (
                   <span className="wb-updated">

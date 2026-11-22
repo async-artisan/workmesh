@@ -165,6 +165,9 @@ export function buildSoftwareDeliveryWorkflowTemplate(
     roleSlots: [
       { key: 'prd-owner', roleKey: 'product', kind: 'PRD_PUBLICATION' },
       { key: 'task-acceptance', roleKey: 'qa', kind: 'TASK_ACCEPTANCE' },
+      ...(!excludeUi
+        ? [{ key: 'prototype-product', roleKey: 'product', kind: 'TASK_ACCEPTANCE' }]
+        : []),
       { key: 'release-acceptance', roleKey: 'product', kind: 'RELEASE_ACCEPTANCE' },
     ],
     steps: [
@@ -192,11 +195,12 @@ export function buildSoftwareDeliveryWorkflowTemplate(
               key: 'design',
               roleKey: 'ui',
               kind: 'PRODUCT',
-              deps: ['prd'],
+              deps: [],
               outputKinds: ['DESIGN'],
-              baselinePolicy: 'NONE',
-              inputBindings: [{ inputKey: 'prd', source: 'UPSTREAM_ARTIFACT', fromStepKey: 'prd' }],
-              gates: implGates,
+              baselinePolicy: 'PUBLISHED_PRD',
+              prototypeRequired: true,
+              inputBindings: [{ inputKey: 'prd', source: 'PUBLISHED_PRD' }],
+              gates: [{ mode: 'ALL', reviewerSlots: ['prototype-product', 'task-acceptance'] }],
             },
           ]),
       {

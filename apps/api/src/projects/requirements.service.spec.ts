@@ -395,7 +395,23 @@ describe('RequirementsService.detail', () => {
         currentArtifactSetId: 'set-1',
         role: { key: 'backend', title: '后端' },
         responsibleUser: { id: 'u-2', email: 'bob@example.com' },
-        instance: { id: 'inst-1' },
+        instance: { id: 'inst-1', definitionRevisionId: 'workflow-1' },
+      },
+    ]);
+    prisma.workflowRevision.findMany.mockResolvedValue([
+      { id: 'workflow-1', definition: { steps: [{ key: 'backend-impl', kind: 'DELIVERY' }] } },
+    ]);
+    prisma.artifactSet.findMany.mockResolvedValue([
+      {
+        id: 'set-1',
+        taskId: 'task-1',
+        taskGeneration: 1,
+        snapshotId: 'snapshot-1',
+        workflowDefinitionRevisionId: 'workflow-1',
+        manifestDigest: 'b'.repeat(64),
+        createdAt: new Date('2026-11-02T00:00:00.000Z'),
+        createdByStamp: null,
+        artifacts: [],
       },
     ]);
     prisma.artifact.findMany.mockResolvedValue([
@@ -449,6 +465,8 @@ describe('RequirementsService.detail', () => {
     prisma.reviewRequest.findMany.mockResolvedValue([
       { ...review, id: 'other-generation', taskGeneration: 2, decisions: [] },
       { ...review, id: 'other-artifact-set', artifactSetId: 'set-2', decisions: [] },
+      { ...review, id: 'wrong-digest', subjectDigest: 'c'.repeat(64), decisions: [] },
+      { ...review, id: 'wrong-gate', kind: 'RELEASE_ACCEPTANCE', decisions: [] },
       review,
       { ...review, id: 'older-match', decisions: [] },
     ]);
@@ -466,12 +484,14 @@ describe('RequirementsService.detail', () => {
       artifactCount: 1,
       review: { id: 'review-1', status: 'OPEN' },
     });
-    expect(result.reviews[2].subjectLabel).toBe('backend-impl');
-    expect(result.reviews[2].decisions[0].actor).toEqual({
+    expect(result.trustChain.tasks[0].reviewId).toBe('review-1');
+    const exact = result.reviews.find((item) => item.id === 'review-1');
+    expect(exact?.subjectLabel).toBe('backend-impl');
+    expect(exact?.decisions[0].actor).toEqual({
       id: 'u-2',
       email: 'bob@example.com',
     });
-    expect(result.counts).toEqual({ tasks: 1, artifacts: 1, reviews: 4, changes: 0 });
+    expect(result.counts).toEqual({ tasks: 1, artifacts: 1, reviews: 6, changes: 0 });
     expect(result.acceptanceKeys).toEqual([]);
   });
 

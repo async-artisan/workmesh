@@ -1,5 +1,5 @@
 import type { V1TaskSnapshot } from './v1-task.repository';
-import type { CodeEvidenceDiagnostics } from '@workmesh/shared';
+import type { CodeEvidenceDiagnostics, PrototypeArchive } from '@workmesh/shared';
 
 export const V1_ARTIFACT_REPOSITORY = Symbol('V1_ARTIFACT_REPOSITORY');
 
@@ -125,6 +125,7 @@ export type V1ArtifactSetSnapshot = {
   artifacts: V1ArtifactSnapshot[];
   /** Populated for read-only artifact-set detail; omitted by deliver responses. */
   codeReview?: V1CodeReviewSummary;
+  prototype?: PrototypeArchive | null;
   createdAt: Date;
 };
 
@@ -173,6 +174,11 @@ export type V1DeliverResultRow = {
 export interface V1ArtifactRepository {
   deliver(input: V1DeliverInput): Promise<V1DeliverResultRow>;
   findArtifactSet(id: string): Promise<V1ArtifactSetSnapshot | null>;
+  findPrototypeArchive?(
+    projectId: string,
+    setId: string,
+  ): Promise<(PrototypeArchive & { knowledgeBaseId: string }) | null>;
+  findPrototypeKnowledgeBaseId?(projectId: string, snapshotId: string): Promise<string | null>;
   /** 当前评审工件的完整 HOSTED 正文；GIT_REF/无字节工件返回 null。 */
   findArtifactBody?(artifactId: string): Promise<V1ArtifactBody | null>;
   /** Read-only external code-review evidence for an artifact set. */

@@ -13,6 +13,7 @@ import {
 import type { Request, Response } from 'express';
 import type { ActionBinding, Principal } from '@workmesh/shared';
 import { cookieNames, resolveCookieMode } from './v1-cookie-policy';
+import { cookieValue } from './v1-cookie-parser';
 import { V1AuthGuard, type V1Request } from './v1-auth.guard';
 import { V1AccountService } from './v1-account.service';
 import { serializeDeletionCookie, setSessionCookies } from './v1-session-cookies';
@@ -78,16 +79,6 @@ function deviceMetadataOf(request: Request): {
   };
 }
 
-function readCookie(request: Request, name: string): string | undefined {
-  const header = request.headers.cookie;
-  if (!header) return undefined;
-  for (const part of header.split(';')) {
-    const [key, ...rest] = part.trim().split('=');
-    if (key === name) return decodeURIComponent(rest.join('='));
-  }
-  return undefined;
-}
-
 function bindingOf(dto: ActionPreviewDto): ActionBinding {
   return {
     action: dto.action,
@@ -115,8 +106,8 @@ export class V1AuthController {
     const mode = resolveCookieMode(process.env.WORKMESH_COOKIE_MODE);
     const names = cookieNames(mode);
     const result = await this.accounts.bootstrap({
-      sessionCookie: readCookie(request, names.session),
-      csrfCookie: readCookie(request, names.csrf),
+      sessionCookie: cookieValue(request.headers.cookie, names.session),
+      csrfCookie: cookieValue(request.headers.cookie, names.csrf),
     });
     if (result.cookies) setSessionCookies(response, mode, result.cookies);
     response.setHeader('Cache-Control', 'no-store');
@@ -132,8 +123,8 @@ export class V1AuthController {
     const mode = resolveCookieMode(process.env.WORKMESH_COOKIE_MODE);
     const names = cookieNames(mode);
     const session = await this.accounts.requireAnonymousSession({
-      sessionCookie: readCookie(request, names.session),
-      csrfCookie: readCookie(request, names.csrf),
+      sessionCookie: cookieValue(request.headers.cookie, names.session),
+      csrfCookie: cookieValue(request.headers.cookie, names.csrf),
       csrfHeader:
         typeof request.headers['x-csrf-token'] === 'string'
           ? request.headers['x-csrf-token']
@@ -167,8 +158,8 @@ export class V1AuthController {
     const mode = resolveCookieMode(process.env.WORKMESH_COOKIE_MODE);
     const names = cookieNames(mode);
     const session = await this.accounts.requireAnonymousSession({
-      sessionCookie: readCookie(request, names.session),
-      csrfCookie: readCookie(request, names.csrf),
+      sessionCookie: cookieValue(request.headers.cookie, names.session),
+      csrfCookie: cookieValue(request.headers.cookie, names.csrf),
       csrfHeader:
         typeof request.headers['x-csrf-token'] === 'string'
           ? request.headers['x-csrf-token']
@@ -196,8 +187,8 @@ export class V1AuthController {
     const mode = resolveCookieMode(process.env.WORKMESH_COOKIE_MODE);
     const names = cookieNames(mode);
     const session = await this.accounts.requireAnonymousSession({
-      sessionCookie: readCookie(request, names.session),
-      csrfCookie: readCookie(request, names.csrf),
+      sessionCookie: cookieValue(request.headers.cookie, names.session),
+      csrfCookie: cookieValue(request.headers.cookie, names.csrf),
       csrfHeader:
         typeof request.headers['x-csrf-token'] === 'string'
           ? request.headers['x-csrf-token']

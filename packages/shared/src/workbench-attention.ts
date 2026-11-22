@@ -24,7 +24,22 @@ export type WorkbenchReviewAttention = {
   basis: 'UNKNOWN';
 };
 
-export type WorkbenchStream = 'REVIEWS' | 'CHANGES' | 'READY_TASKS' | 'OVERDUE_APPROVALS';
+export type WorkbenchTaskFollowup = {
+  kind: 'CLARIFICATION' | 'REWORK' | 'REVIEW_WAIT';
+  targetId: string;
+  taskId: string;
+  projectId: string;
+  projectName: string;
+  requirement: { code: string; title: string };
+  role: { key: string; title: string };
+  stepKey: string;
+  ageSeconds: number | null;
+  actionable: boolean;
+  deferred: boolean;
+};
+
+export type WorkbenchStream =
+  'REVIEWS' | 'CHANGES' | 'READY_TASKS' | 'TASK_FOLLOWUPS' | 'OVERDUE_APPROVALS';
 
 export type WorkbenchStreamCoverage = {
   stream: WorkbenchStream;

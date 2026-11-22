@@ -42,6 +42,7 @@ const STREAM_LABELS = {
   REVIEWS: '评审',
   CHANGES: '待确认变更',
   READY_TASKS: '前置就绪任务',
+  TASK_FOLLOWUPS: '任务跟进',
   OVERDUE_APPROVALS: '逾期审批',
 };
 

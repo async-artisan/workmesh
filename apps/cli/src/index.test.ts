@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +8,7 @@ import { buildProgram, main, readOption, reviewSubjectOf } from './index';
 import { snapshotTree } from './workspace-fixtures';
 import { saveWorkspace } from './config';
 import { saveCredential } from './credential-store';
+import { createProductRun, saveProductRun } from './product';
 
 const PROJECT = '2f6c1c4b-6b0e-4f5d-9c2d-2b1b4b0f9b4a';
 const API = 'https://workmesh.example.com/api/v1';
@@ -127,9 +128,11 @@ describe('CLI command surface', () => {
       'receipt',
       'changes',
       'product',
+      'prototype',
       'doctor',
       'workspace',
       'tasks',
+      'clarification',
     ])
       expect(names).toContain(expected);
     for (const legacy of [
@@ -257,6 +260,197 @@ async function authenticatedWorkspace() {
   });
   return { dir, home, credentialId, args: ['--dir', dir, '--config-home', home, '--json'] };
 }
+
+describe('workspace onboard', () => {
+  it('预览零写入，拒绝变更后的资料，并沿用原操作恢复部分提交', async () => {
+    const ws = await authenticatedWorkspace();
+    const kb = randomUUID();
+    await writeFile(join(ws.dir, 'README.md'), '# Overview');
+    await writeFile(join(ws.dir, 'AGENTS.md'), '# Workflow');
+    const args = [
+      'workspace',
+      'onboard',
+      '--kb',
+      kb,
+      '--file',
+      'README.md',
+      'AGENTS.md',
+      ...ws.args,
+    ];
+    const calls: { key: string | null; title: string }[] = [];
+    const refs = {
+      documentId: randomUUID(),
+      revisionId: randomUUID(),
+      reviewRequestId: randomUUID(),
+    };
+    const network = vi.fn(async (url: string, options: RequestInit) => {
+      expect(url).toBe(`${API}/projects/${PROJECT}/documents`);
+      const body = JSON.parse(String(options.body));
+      expect(body).toMatchObject({ knowledgeBaseId: kb, kind: 'KNOWLEDGE' });
+      expect(Buffer.from(body.bodyBase64, 'base64').toString()).toContain('原文 SHA-256');
+      calls.push({ key: new Headers(options.headers).get('idempotency-key'), title: body.title });
+      if (calls.length === 2) return new Response('{}', { status: 503 });
+      return new Response(
+        JSON.stringify({ data: refs, meta: { requestId: 'candidate-created' } }),
+        { status: 201 },
+      );
+    });
+    vi.stubGlobal('fetch', network);
+    const lines = capture();
+    const output = () => JSON.parse(lines.at(-1)!);
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const before = await snapshotTree(ws.dir);
+    expect(await main(args)).toBe(0);
+    const digest = output().data.digest;
+    expect(output().data).toMatchObject({
+      target: { projectId: PROJECT, knowledgeBaseId: kb },
+      writes: [],
+    });
+    expect(await snapshotTree(ws.dir)).toEqual(before);
+    const apply = [...args, '--apply', digest];
+    await writeFile(join(ws.dir, 'README.md'), '# Changed');
+    expect(await main(apply)).not.toBe(0);
+    expect(output().error.code).toBe('VALIDATION_FAILED');
+    expect(network).not.toHaveBeenCalled();
+    await writeFile(join(ws.dir, 'README.md'), '# Overview');
+    expect(await main(apply)).not.toBe(0);
+    expect(output().error.details).toMatchObject({
+      path: 'README.md',
+      completed: [{ path: 'AGENTS.md', ...refs }],
+    });
+    expect(await main(apply)).toBe(0);
+    expect(output().data.items).toMatchObject([
+      { path: 'AGENTS.md', reused: true },
+      { path: 'README.md', reused: false },
+    ]);
+    expect(calls.map(({ title }) => title)).toEqual(['AGENTS.md', 'README.md', 'README.md']);
+    expect(calls[2]?.key).toBe(calls[1]?.key);
+  });
+
+  it('拒绝越界、链接和疑似凭据，未绑定也可以盘点入口', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wm-onboard-preview-'));
+    const args = ['workspace', 'onboard', '--dir', dir, '--json'];
+    await writeFile(join(dir, 'README.md'), '# Overview');
+    await writeFile(join(dir, 'bad.md'), '-----BEGIN PRIVATE KEY-----');
+    if (process.platform !== 'win32') await symlink('README.md', join(dir, 'link.md'));
+    const lines = capture();
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    expect(await main(args)).toBe(0);
+    expect(JSON.parse(lines.at(-1)!).data).toMatchObject({
+      suggestions: ['README.md'],
+      target: null,
+      writes: [],
+    });
+    for (const path of [
+      '../README.md',
+      'bad.md',
+      ...(process.platform === 'win32' ? [] : ['link.md']),
+    ]) {
+      expect(await main([...args, '--file', path])).not.toBe(0);
+      expect(JSON.parse(lines.at(-1)!).error.code).toBe('LOCAL_INPUT_INVALID');
+    }
+  });
+});
+
+describe('Product Agent formal requirement recovery', () => {
+  it('resumes an uncertain start with the original operation, without resetting linked state', async () => {
+    const ws = await authenticatedWorkspace();
+    const id = randomUUID();
+    const seen: string[] = [];
+    const network = vi.fn(async (_url: string, options: RequestInit) => {
+      seen.push(new Headers(options.headers).get('idempotency-key') ?? '');
+      if (seen.length === 1) return new Response('{}', { status: 503 });
+      return new Response(JSON.stringify({ data: { id }, meta: { requestId: 'created' } }), {
+        status: 201,
+      });
+    });
+    vi.stubGlobal('fetch', network);
+    const lines = capture();
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const start = [
+      'product',
+      'start',
+      '--mode',
+      'REQUIREMENT',
+      '--request',
+      'REQ-RECOVERY',
+      '--title',
+      '导入',
+      '--text',
+      '导入客户',
+    ];
+    expect(await main([...start, ...ws.args])).not.toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+      error: { details: { productRequestId: 'REQ-RECOVERY', operationId: seen[0] } },
+    });
+    expect(await main(['product', 'resume', '--request', 'REQ-RECOVERY', ...ws.args])).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ data: { requirementId: null } });
+    expect(await main([...start, ...ws.args])).toBe(0);
+    expect(seen).toEqual([seen[0], seen[0]]);
+    expect(
+      await main([
+        'product',
+        'update',
+        '--request',
+        'REQ-RECOVERY',
+        '--understanding',
+        '{"facts":["保留该事实"]}',
+        ...ws.args,
+      ]),
+    ).toBe(0);
+    const revision = JSON.parse(lines.at(-1)!).data.revision;
+    expect(await main([...start, ...ws.args])).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ data: { requirementId: id, revision } });
+    expect(network).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Product Agent review PRD', () => {
+  it('runs update, confirm and draft locally and returns the candidate acceptance data', async () => {
+    const ws = await authenticatedWorkspace();
+    const requestId = 'PRD-REVIEW';
+    await saveProductRun(
+      ws.dir,
+      createProductRun({
+        requestId,
+        projectId: PROJECT,
+        requirementId: randomUUID(),
+        title: '切换输入格式',
+        sourceText: '让用户选择 CSV 格式',
+        mode: 'REQUIREMENT',
+      }),
+    );
+    const lines = capture();
+    const network = vi.fn();
+    vi.stubGlobal('fetch', network);
+    const acceptance = {
+      key: 'csv-format',
+      text: '输入 CSV 后显示识别出的格式',
+      verification: 'DEMO',
+    };
+    const args = ['--request', requestId, ...ws.args];
+    const understanding = JSON.stringify({
+      acceptance: [{ ...acceptance, text: ` ${acceptance.text} ` }],
+      prdReview: {
+        scenarios: [
+          {
+            priority: 'P1',
+            title: '识别格式',
+            flow: '输入 CSV 以预览识别结果',
+            acceptanceKeys: ['csv-format'],
+          },
+        ],
+      },
+    });
+    expect(await main(['product', 'update', '--understanding', understanding, ...args])).toBe(0);
+    expect(await main(['product', 'confirm', ...args])).toBe(0);
+    expect(await main(['product', 'draft', ...args])).toBe(0);
+    const { data } = JSON.parse(lines.at(-1)!);
+    expect(data).toMatchObject({ requestId, status: 'PRD_DRAFT', acceptance: [acceptance] });
+    expect(await readFile(data.file, 'utf8')).toContain('### P1 识别格式');
+    expect(network).not.toHaveBeenCalled();
+  });
+});
 
 describe('read-only context inspection', () => {
   it('requires no claim or version and only performs the input-status GET', async () => {
@@ -568,6 +762,60 @@ describe('CLI actionable task and review results', () => {
       status: 'COMMITTED',
       resultRefs: { reviewRequestId },
     });
+  });
+});
+
+describe('CLI clarifications', () => {
+  it('posts the exact claim and versions using the selected idempotency key, with no HUMAN answer command', async () => {
+    const ws = await authenticatedWorkspace();
+    const taskId = randomUUID();
+    const claimId = randomUUID();
+    const clarificationId = randomUUID();
+    const operation = randomUUID();
+    const request = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            data: { clarificationId, taskGeneration: 3, taskVersion: 5, taskWorkStatus: 'BLOCKED' },
+            meta: { requestId: 'clarification-write' },
+          }),
+          { status: 201 },
+        ),
+    );
+    vi.stubGlobal('fetch', request);
+    const lines = capture();
+    expect(
+      await main([
+        'clarification',
+        'ask',
+        '--task',
+        taskId,
+        '--claim',
+        claimId,
+        '--expected-version',
+        '4',
+        '--expected-generation',
+        '3',
+        '--question',
+        '请确认退款规则。',
+        '--operation',
+        operation,
+        ...ws.args,
+      ]),
+    ).toBe(0);
+    const [url, init] = request.mock.calls[0]!;
+    expect(new URL(url).pathname).toBe(`/api/v1/tasks/${taskId}/clarifications`);
+    expect(new Headers(init.headers).get('Idempotency-Key')).toBe(operation);
+    expect(JSON.parse(String(init.body))).toEqual({
+      claimId,
+      expectedTaskVersion: 4,
+      expectedTaskGeneration: 3,
+      question: '请确认退款规则。',
+      blocksTask: true,
+    });
+    expect(JSON.parse(lines[0]!).data).toMatchObject({ clarificationId, operationId: operation });
+    const command = buildProgram().commands.find((entry) => entry.name() === 'clarification');
+    expect(command?.commands.map((entry) => entry.name())).toEqual(['ask', 'list', 'responses']);
   });
 });
 

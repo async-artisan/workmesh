@@ -3,17 +3,9 @@ import type { Request } from 'express';
 import type { V1Principal } from './v1-policy';
 import { cookieNames, resolveCookieMode } from './v1-cookie-policy';
 import { V1AuthService } from './v1-auth.service';
+import { cookieValue } from './v1-cookie-parser';
 
 export type V1Request = Request & { v1Principal?: V1Principal; requestId?: string };
-
-function cookieValue(header: string | undefined, name: string): string | undefined {
-  if (!header) return undefined;
-  for (const part of header.split(';')) {
-    const [key, ...rest] = part.trim().split('=');
-    if (key === name) return decodeURIComponent(rest.join('='));
-  }
-  return undefined;
-}
 
 @Injectable()
 export class V1AuthGuard implements CanActivate {

@@ -14,8 +14,10 @@ import {
 import { EmptyState } from '../components/EmptyState';
 import { ErrorState } from '../components/ErrorState';
 import { PageState } from '../components/PageState';
+import { ProjectBlockers } from '../components/ProjectBlockers';
 import { StaleDataBanner } from '../components/StaleDataBanner';
 import { useProjectStore } from '../store/project';
+import { useAuthStore } from '../store/auth';
 
 type SectionKey = 'overview' | 'repositories' | 'members';
 
@@ -41,6 +43,8 @@ export function ProjectDetail({ projectId: routeProjectId }: { projectId?: strin
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [stale, setStale] = useState(false);
+  const [blockersRefresh, setBlockersRefresh] = useState(0);
+  const viewerId = useAuthStore((state) => state.user?.id);
 
   // 进入项目详情即把项目上下文切到这个项目，后续需求/看板/知识库都落在同一项目。
   useEffect(() => {
@@ -71,6 +75,7 @@ export function ProjectDetail({ projectId: routeProjectId }: { projectId?: strin
       setRepositories(repositoryList);
       setMembers(memberList);
       setDefinitions(definitionPage.items);
+      setBlockersRefresh((value) => value + 1);
       setError('');
       setStale(false);
       return true;
@@ -169,6 +174,18 @@ export function ProjectDetail({ projectId: routeProjectId }: { projectId?: strin
           ))}
         </div>
       </nav>
+
+      {section === 'overview' &&
+        project.id === projectId &&
+        !project.archivedAt &&
+        members.some(
+          (member) => member.id === viewerId && ['OWNER', 'ADMIN'].includes(member.role),
+        ) && (
+          <ProjectBlockers
+            key={`${projectId}:${viewerId}:${blockersRefresh}`}
+            projectId={projectId}
+          />
+        )}
 
       {section === 'overview' && (
         <div className="project-detail-grid">

@@ -23,6 +23,8 @@ workmesh workspace init --join "<同一个一次性接入码>" --root "<同一�
 
 `--host` 接受 `codex` 或 `claude-code`。非交互执行需要 `--apply --yes`；`--yes` 不能替代 `--apply`，浏览器设备批准仍需由人完成。一次性码已消费后不能重复使用；中断处理见下文。
 
+如果从源码构建后把 `workmesh` 链接到 `apps/cli/dist/index.js`，启动时会使用当前终端 `PATH` 中的 Node。请在运行命令的同一个终端用 `node -v` 确认版本至少为 20.19。若终端还需要为其他项目保留旧版 Node，可直接用受支持的 Node 绝对路径运行 `apps/cli/dist/index.js`，或者使用自带运行时的发行包。
+
 ## Windows 的 Shell 和路径
 
 命令默认使用一行，避免续行符被另一个 Shell 解释。下表中两种写法指向同一个示例业务目录；替换成自己的真实路径。空格路径始终保留双引号。
@@ -80,6 +82,19 @@ workmesh setup --dir "<业务项目绝对路径>" --role frontend --host codex
 `setup` 会做预检并使用浏览器设备授权。已接入目录可读取平台和项目配置，内置角色随发行包自动定位，通常无需 `--package`。六个内置角色是 `product`、`ui`、`frontend`、`backend`、`qa`、`ops`；选择本次实际承担的角色。自定义角色包才需要显式 `--package "<自定义角色包绝对目录>"`，目录必须含 `manifest.json`。路径无效时 CLI 会报错并提示可用候选，不会偷偷换成另一个包。
 
 绑定和资源检查后，按 [README 的任务命令](../README.md#cli) 使用 `context --inspect` → `claim` → `context --execution` → `deliver --execution` → `review --execution` → `changes`。认领返回执行编号，CLI 从原收据自动携带准确任务状态；`deliver` 自动创建本轮评审，`review --execution` 读取它。批准、返修、撤销和发布仍在 Web 完成。
+
+## 初始化历史项目知识
+
+已经绑定的业务项目可以把现有资料批量提交为待评审的知识候选。先查看入口资料，再明确选择本批要提交的文件：
+
+```text
+workmesh workspace onboard --dir "<业务项目目录>"
+workmesh workspace onboard --dir "<业务项目目录>" --kb "<知识库UUID>" --file README.md handbook/start-here.md
+```
+
+预览不联网、不写入，展示目标项目和知识库，以及每份文档的路径、来源和摘要。核对目标和原文、移除敏感内容后，在第二条原命令末尾追加 `--apply <预览摘要>`。每批最多 20 份，每份最多 256 KiB，只接受工作区内的 UTF-8 Markdown 和 TXT 文件。内容能与本机 Git `HEAD` 匹配时记录提交号，否则标注为本机未核验资料。
+
+提交沿用当前角色的知识候选权限，逐份返回评审编号。遇到中断可在同一工作区用相同凭据和原命令重跑，已完成的文档会复用收据。已提交文档的后续修改使用 `candidate --document <uuid>`。知识在 Web 审核发布后生效。初始化仅覆盖选定文档，历史工单、评审记录和仓库代码不在导入范围内。
 
 ## 已有配置、兼容入口与中断恢复
 

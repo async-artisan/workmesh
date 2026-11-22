@@ -602,6 +602,8 @@ model Task {
   currentClaimId  String? @db.Uuid
   currentSnapshotId String? @db.Uuid
   currentArtifactSetId String? @db.Uuid
+  /// 原因指针：只有本代次的澄清从 ACTIVE 进入 BLOCKED 时才写入。
+  clarificationBlockId String? @db.Uuid
   unitId          String? @db.Uuid
   instance        WorkflowInstance @relation(fields: [workflowInstanceId, projectId], references: [id, projectId], onDelete: Restrict)
   unit            Unit? @relation(fields: [unitId, projectId], references: [id, projectId], onDelete: Restrict)
@@ -611,6 +613,8 @@ model Task {
   snapshots       ContextSnapshot[]
   artifactSets    ArtifactSet[]
   reviews         ReviewRequest[]
+  clarifications  Clarification[] @relation("ClarificationTask")
+  clarificationDependents Clarification[] @relation("ClarificationDependency")
   @@unique([workflowInstanceId, stepKey])
   @@unique([id, projectId])
   /// 就绪队列：按项目 + 执行状态过滤并按 (stepKey, id) 排序，缺索引时每次轮询都全表扫再排序。
@@ -659,6 +663,7 @@ model ContextSnapshot {
   createdByStamp  PrincipalStamp @relation(fields: [createdByStampId], references: [id], onDelete: Restrict)
   resources       SnapshotResourceRef[]
   verificationBindings VerificationBinding[]
+  clarificationReferences Clarification[]
   @@unique([id, projectId])
   @@index([taskId, taskGeneration])
   @@index([requirementId, requirementGeneration])
@@ -986,6 +991,8 @@ model PrincipalStamp {
   reviewDiscussionEntries ReviewDiscussionEntry[]
   verificationObservations VerificationObservation[]
   verificationBindings VerificationBinding[]
+  clarifications      Clarification[]
+  clarificationResponses ClarificationResponse[]
 
   @@index([projectId, createdAt])
   @@index([userId, createdAt])
@@ -1012,6 +1019,59 @@ model AuditEvent {
   @@index([projectId, createdAt])
   @@index([targetType, targetId, createdAt])
   @@index([actorStampId])
+  @@schema("workmesh_v1")
+}
+
+enum ClarificationStatus {
+  OPEN
+  DEFERRED
+  CONFIRMED
+  @@schema("workmesh_v1")
+}
+
+enum ClarificationDecision {
+  CONFIRM
+  DEFER
+  @@schema("workmesh_v1")
+}
+
+model Clarification {
+  id                    String @id @default(uuid()) @db.Uuid
+  projectId             String @db.Uuid
+  taskId                String @db.Uuid
+  taskGeneration        Int
+  requirementGeneration Int
+  snapshotId            String? @db.Uuid
+  dependsOnTaskId       String? @db.Uuid
+  question              String @db.VarChar(4000)
+  blocksTask            Boolean
+  status                ClarificationStatus @default(OPEN)
+  version               Int @default(1)
+  createdByStampId      String @db.Uuid
+  createdAt             DateTime @default(now()) @db.Timestamptz(3)
+  task                  Task @relation("ClarificationTask", fields: [taskId, projectId], references: [id, projectId], onDelete: Restrict)
+  dependency            Task? @relation("ClarificationDependency", fields: [dependsOnTaskId, projectId], references: [id, projectId], onDelete: Restrict)
+  snapshot              ContextSnapshot? @relation(fields: [snapshotId, projectId], references: [id, projectId], onDelete: Restrict)
+  createdByStamp        PrincipalStamp @relation(fields: [createdByStampId], references: [id], onDelete: Restrict)
+  responses             ClarificationResponse[]
+
+  @@index([projectId, taskId, taskGeneration, blocksTask, status], map: "Clarification_pending_task_idx")
+  @@index([projectId, taskId, createdAt, id], map: "Clarification_history_idx")
+  @@schema("workmesh_v1")
+}
+
+model ClarificationResponse {
+  id                String @id @default(uuid()) @db.Uuid
+  clarificationId   String @db.Uuid
+  version           Int
+  decision          ClarificationDecision
+  body              String @db.VarChar(4000)
+  createdByStampId  String @db.Uuid
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  clarification     Clarification @relation(fields: [clarificationId], references: [id], onDelete: Restrict)
+  createdByStamp    PrincipalStamp @relation(fields: [createdByStampId], references: [id], onDelete: Restrict)
+
+  @@unique([clarificationId, version])
   @@schema("workmesh_v1")
 }
 

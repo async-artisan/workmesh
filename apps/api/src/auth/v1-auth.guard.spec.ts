@@ -124,6 +124,12 @@ async function authenticate(request: Partial<V1Request>) {
 }
 
 describe('V1AuthGuard real request path', () => {
+  it('treats malformed cookie encoding as missing credentials instead of throwing URIError', async () => {
+    await expect(
+      authenticate({ method: 'GET', url: '/v1/projects', headers: { cookie: 'wm_session=%ZZ' } }),
+    ).rejects.toMatchObject({ code: 'AUTH_REQUIRED', status: 401 });
+  });
+
   it('rejects a HUMAN cookie write without Origin', async () => {
     await expect(
       authenticate({

@@ -1,23 +1,40 @@
-import type { ActivityItem, WorkbenchSnapshot } from '../api/resources';
+import type { ActivityItem, WorkbenchReviewItem, WorkbenchSnapshot } from '../api/resources';
+
+export function canDecideWorkbenchReview(review: WorkbenchReviewItem): boolean {
+  return (
+    review.status === 'OPEN' && review.slots.some((slot) => slot.viewerCanDecide && !slot.decided)
+  );
+}
+
+export function personalWorkbenchTasks(snapshot: WorkbenchSnapshot) {
+  const followups = (snapshot.followups ?? []).filter((item) => item.actionable);
+  const reworkIds = new Set(
+    followups.filter((item) => item.kind === 'REWORK').map((item) => item.taskId),
+  );
+  return {
+    followups,
+    ready: snapshot.readyTasks.filter(
+      (task) => task.claimEligibility?.canClaim === true && !reworkIds.has(task.taskId),
+    ),
+  };
+}
 
 /** Count only decisions assigned to this viewer and claims the server says this viewer can make. */
 export function actionableNotificationCounts(snapshot: WorkbenchSnapshot) {
-  const reviews = snapshot.reviews.filter((review) =>
-    review.slots.some((slot) => slot.viewerCanDecide && !slot.decided),
-  );
+  const reviews = snapshot.reviews.filter(canDecideWorkbenchReview);
   const signOffs = reviews.filter(
     (review) => review.kind === 'TASK_ACCEPTANCE' || review.kind === 'RELEASE_ACCEPTANCE',
   ).length;
-  const readyTasks = snapshot.readyTasks.filter(
-    (task) => task.claimEligibility?.canClaim === true,
-  ).length;
+  const { ready, followups } = personalWorkbenchTasks(snapshot);
+  const readyTasks = ready.length;
   const changes = snapshot.changes.length;
   return {
     signOffs,
     approvals: reviews.length - signOffs,
     changes,
     readyTasks,
-    total: reviews.length + changes + readyTasks,
+    followups: followups.length,
+    total: reviews.length + changes + readyTasks + followups.length,
   };
 }
 

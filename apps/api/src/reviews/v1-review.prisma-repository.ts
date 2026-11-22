@@ -6,10 +6,18 @@ import {
 } from '../prisma/serializable-retry';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
-import { V1_ERROR_CODES, WorkmeshError, workflowStepDisplayNameOf } from '@workmesh/shared';
+import {
+  V1_ERROR_CODES,
+  WorkmeshError,
+  workflowRequiresPrototype,
+  workflowStepDisplayNameOf,
+} from '@workmesh/shared';
 import { normalizeRoute } from '../common/v1-idempotency';
+import { V1AuthorizationService } from '../auth/v1-authorization';
+import { V1AuthorizationPrismaRepository } from '../auth/v1-authorization.prisma-repository';
 import { assertWorkflowInstanceActive } from '../tasks/v1-task-consistency-policy';
 import { snapshotStepsOf } from '../tasks/v1-snapshot-step';
+import { readPrototypeArchive } from '../tasks/v1-prototype';
 import { PrismaClient as V1PrismaClient } from '../../../node_modules/.prisma/workmesh-v1-client';
 type V1TransactionClient = Omit<
   V1PrismaClient,
@@ -642,6 +650,26 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
         { artifactSetId: set.id, taskId: set.taskId, stepKey: set.task.stepKey },
         422,
       );
+    const prototypeReview = workflowRequiresPrototype(revision.definition, set.task.stepKey)
+      ? await tx.reviewRequest.findFirst({
+          where: {
+            projectId: set.projectId,
+            taskId: set.taskId,
+            taskGeneration: set.taskGeneration,
+            artifactSetId: set.id,
+            kind,
+            status: 'OPEN',
+          },
+          select: { subjectDigest: true },
+        })
+      : undefined;
+    if (prototypeReview === null)
+      throw new WorkmeshError(
+        V1_ERROR_CODES.REVIEW_CLOSED,
+        'PROTOTYPE_REVIEW_ALREADY_CLOSED',
+        undefined,
+        409,
+      );
     const bindings: V1AcceptanceSlotBinding[] = acceptanceSlotBindings(
       revision.definition,
       instance.bindings,
@@ -659,7 +687,7 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
 
     return {
       kind,
-      subjectDigest: set.manifestDigest,
+      subjectDigest: prototypeReview?.subjectDigest ?? set.manifestDigest,
       slots: bindings.map((binding) => ({
         slotKey: binding.slotKey,
         requiredUserId: binding.userId,
@@ -1043,7 +1071,21 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
         // 1) 读取 review，再按固定锁顺序锁 Project 行 FOR UPDATE（项目级串行写边界）。
         const review = await tx.reviewRequest.findUnique({
           where: { id: input.reviewId },
-          include: { approvalSlots: true, decisions: true },
+          include: {
+            approvalSlots: true,
+            decisions: true,
+            task: {
+              select: {
+                stepKey: true,
+                executionStatus: true,
+                instance: {
+                  select: {
+                    definitionRevisionId: true,
+                  },
+                },
+              },
+            },
+          },
         });
         if (!review)
           throw new WorkmeshError(
@@ -1102,6 +1144,52 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
             { slotId: input.slotId },
             409,
           );
+
+        const workflowRevisionId =
+          input.decision === 'APPROVE' && review.artifactSetId
+            ? review.task?.instance.definitionRevisionId
+            : null;
+        const workflow = workflowRevisionId
+          ? await tx.workflowRevision.findFirst({
+              where: { id: workflowRevisionId, projectId: review.projectId },
+              select: { definition: true },
+            })
+          : null;
+        if (
+          input.decision === 'APPROVE' &&
+          review.artifactSetId &&
+          review.task &&
+          workflowRequiresPrototype(workflow?.definition, review.task.stepKey)
+        ) {
+          const archive = await readPrototypeArchive(tx, review.projectId, review.artifactSetId);
+          if (
+            review.task.executionStatus !== 'REVIEW_PENDING' ||
+            archive?.applicability !== 'CURRENT'
+          )
+            throw new WorkmeshError(
+              V1_ERROR_CODES.BASELINE_STALE,
+              'PROTOTYPE_EVIDENCE_STALE',
+              undefined,
+              409,
+            );
+          const authorization = new V1AuthorizationService(
+            V1AuthorizationPrismaRepository.forTransaction(tx),
+          );
+          if (
+            !(
+              await authorization.resolveKnowledgeAccess(
+                { kind: 'HUMAN', userId: input.actorUserId, scopes: [] },
+                archive.knowledgeBaseId,
+              )
+            ).canRead
+          )
+            throw new WorkmeshError(
+              V1_ERROR_CODES.RESOURCE_NOT_FOUND,
+              'PROTOTYPE_NOT_READABLE',
+              undefined,
+              404,
+            );
+        }
 
         // 3) 条件消费票据：要求影响行数恰为 1；并发两次消费只允许一次成功。
         const consumed = await tx.$executeRaw(
@@ -2183,6 +2271,7 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
           ...(task.workStatus === 'PAUSED' || task.workStatus === 'CANCELLED'
             ? {}
             : { workStatus: 'ACTIVE' as const }),
+          clarificationBlockId: null,
           currentClaimId: null,
           currentSnapshotId: null,
           currentArtifactSetId: null,
@@ -2234,6 +2323,7 @@ export class V1ReviewPrismaRepository implements V1ReviewRepository {
         version: { increment: 1 },
         executionStatus: 'OPEN',
         workStatus: 'BLOCKED',
+        clarificationBlockId: null,
         currentClaimId: null,
       },
     });

@@ -22,6 +22,7 @@ import {
 } from '../components/RequirementPipeline';
 import { WorkflowInstanceDialog } from '../components/WorkflowInstanceDialog';
 import { TaskInputStatusPanel } from '../components/TaskInputStatusPanel';
+import { TaskClarificationPanel } from '../components/TaskClarificationPanel';
 import { TaskRelations } from '../components/TaskRelations';
 import { RequirementTrustChain } from '../components/RequirementTrustChain';
 import { RequirementPrdPanel, type RequirementPrdCount } from '../components/RequirementPrdPanel';
@@ -305,9 +306,15 @@ export function RequirementDetail({
     ? selectedProjectId
     : (routeProject?.id ?? selectedProjectId);
 
-  const [detail, setDetail] = useState<RequirementDetailView | null>(null);
+  const detailScope = JSON.stringify([effectiveProjectId, routeKey]);
+  const [loadedDetail, setLoadedDetail] = useState<{
+    scope: string;
+    value: RequirementDetailView;
+  } | null>(null);
+  const detail = loadedDetail?.scope === detailScope ? loadedDetail.value : null;
   const [prdCount, setPrdCount] = useState<RequirementPrdCount | null>(null);
   const focusedTaskId = searchParams.get('taskId');
+  const focusedClarificationId = focusedTaskId ? searchParams.get('clarificationId') : null;
   // 页签只由 URL 派生。taskId 深链优先显示任务，切换页签会同时清除该定位参数。
   const tab: DetailTab = focusedTaskId
     ? 'tasks'
@@ -391,7 +398,7 @@ export function RequirementDetail({
 
   useEffect(() => {
     if (!effectiveProjectId || !routeKey) {
-      setDetail(null);
+      setLoadedDetail(null);
       setLoading(false);
       return;
     }
@@ -403,11 +410,11 @@ export function RequirementDetail({
     requirementApi
       .detail(effectiveProjectId, routeKey)
       .then((value) => {
-        if (alive) setDetail(value);
+        if (alive) setLoadedDetail({ scope: detailScope, value });
       })
       .catch((caught: unknown) => {
         if (!alive) return;
-        setDetail(null);
+        setLoadedDetail(null);
         setError(formatApiError(caught));
       })
       .finally(() => {
@@ -529,23 +536,44 @@ export function RequirementDetail({
     let alive = true;
     (async () => {
       const next: Record<string, StepDependencyGraph> = {};
-      const revisionCache = new Map<string, StepDependencyGraph>();
-      for (const instanceId of instanceIds) {
-        try {
-          const instance = await workflowApi.instance(instanceId);
-          const revisionId = instance.definitionRevisionId;
-          let graph = revisionCache.get(revisionId);
-          if (!graph) {
-            const revision = await workflowApi.revision(revisionId);
-            graph = stepDependencyGraph(revision.definition);
-            revisionCache.set(revisionId, graph);
+      const instances = await Promise.all(
+        instanceIds.map(async (instanceId) => {
+          try {
+            const instance = await workflowApi.instance(instanceId);
+            return { instanceId, revisionId: instance.definitionRevisionId };
+          } catch {
+            return null;
           }
-          next[instanceId] = graph;
-        } catch {
-          // 缺失即不可用；保留空对象会被误读成「没有依赖」，所以这里不写入 next。
-        }
+        }),
+      );
+      if (!alive) return;
+
+      const revisionIds = [
+        ...new Set(instances.flatMap((item) => (item ? [item.revisionId] : []))),
+      ];
+      const revisions = await Promise.all(
+        revisionIds.map(async (revisionId) => {
+          try {
+            const revision = await workflowApi.revision(revisionId);
+            return [revisionId, stepDependencyGraph(revision.definition)] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (!alive) return;
+
+      const revisionCache = new Map(
+        revisions.filter(
+          (entry): entry is readonly [string, StepDependencyGraph] => entry !== null,
+        ),
+      );
+      for (const item of instances) {
+        if (!item) continue;
+        const graph = revisionCache.get(item.revisionId);
+        if (graph) next[item.instanceId] = graph;
       }
-      if (alive) setStepDepsByInstance(next);
+      setStepDepsByInstance(next);
     })();
     return () => {
       alive = false;
@@ -572,12 +600,14 @@ export function RequirementDetail({
         (current) => {
           const nextParams = new URLSearchParams(current);
           nextParams.delete('taskId');
+          nextParams.delete('clarificationId');
           return nextParams;
         },
         { replace: true },
       );
       return;
     }
+    if (focusedClarificationId) setExpandedTaskId(focusedTaskId);
     let cancelled = false;
     const frame = window.requestAnimationFrame(() => {
       if (cancelled) return;
@@ -595,7 +625,7 @@ export function RequirementDetail({
       window.cancelAnimationFrame(frame);
       window.clearTimeout(timer);
     };
-  }, [tab, focusedTaskId, detail, setSearchParams]);
+  }, [tab, focusedTaskId, focusedClarificationId, detail, setSearchParams]);
 
   const taskGroups = useMemo(() => {
     const map = new Map<string, { key: string; title: string; tasks: RequirementTaskDetail[] }>();
@@ -1090,6 +1120,7 @@ export function RequirementDetail({
         nextParams.set('tab', next);
         if (taskId) nextParams.set('taskId', taskId);
         else nextParams.delete('taskId');
+        nextParams.delete('clarificationId');
         return nextParams;
       },
       { replace: true },
@@ -1119,14 +1150,15 @@ export function RequirementDetail({
     window.requestAnimationFrame(() => tabRefs.current[nextIndex!]?.focus());
   }
 
-  async function reloadDetail() {
+  async function reloadDetail(signal?: AbortSignal) {
     if (!effectiveProjectId || !routeKey) return;
     try {
-      const value = await requirementApi.detail(effectiveProjectId, routeKey);
-      setDetail(value);
+      const value = await requirementApi.detail(effectiveProjectId, routeKey, signal);
+      if (signal?.aborted) return;
+      setLoadedDetail({ scope: detailScope, value });
       setError('');
     } catch (caught) {
-      setError(formatApiError(caught));
+      if (!signal?.aborted) setError(formatApiError(caught));
     }
   }
 
@@ -1161,7 +1193,7 @@ export function RequirementDetail({
         title: editTitle.trim(),
         description: editDescription.trim(),
       });
-      setDetail({ ...detail, requirement: updated });
+      setLoadedDetail({ scope: detailScope, value: { ...detail, requirement: updated } });
       setEditOpen(false);
     } catch (caught) {
       setEditError(formatApiError(caught));
@@ -1721,7 +1753,19 @@ export function RequirementDetail({
                                     onFocus={focusTask}
                                   />
                                   {expandedTaskId === task.id && (
-                                    <TaskInputStatusPanel key={task.id} taskId={task.id} />
+                                    <>
+                                      <TaskInputStatusPanel key={task.id} taskId={task.id} />
+                                      <TaskClarificationPanel
+                                        key={`${task.id}:${user?.id ?? ''}:${task.id === focusedTaskId ? (focusedClarificationId ?? '') : ''}`}
+                                        taskId={task.id}
+                                        focusId={
+                                          task.id === focusedTaskId
+                                            ? (focusedClarificationId ?? undefined)
+                                            : undefined
+                                        }
+                                        onTaskChanged={reloadDetail}
+                                      />
+                                    </>
                                   )}
                                 </div>
                               </details>

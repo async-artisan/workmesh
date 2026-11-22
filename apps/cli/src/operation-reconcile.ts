@@ -1,3 +1,4 @@
+import { requireCandidateResultRefs } from './candidate';
 import { asCliError, CliError } from './errors';
 import { assertReusable, finishOperation, readReceipt } from './receipts';
 
@@ -67,8 +68,13 @@ export async function reconcileOperation(input: {
   const refs = server.resultRefs;
   if (!refs || typeof refs !== 'object' || Array.isArray(refs))
     throw new CliError('PROTOCOL_INVALID', '服务端 resultRefs 非法');
+  // 文档创建收据保存了完整响应快照，本机只保留编号。
+  const entries =
+    localRoute === `/projects/${input.projectId}/documents` && 'document' in refs
+      ? requireCandidateResultRefs(refs)
+      : refs;
   const resultRefs: Record<string, string | number | null> = {};
-  for (const [key, ref] of Object.entries(refs)) {
+  for (const [key, ref] of Object.entries(entries)) {
     if (
       typeof ref === 'string' ||
       (typeof ref === 'number' && Number.isFinite(ref)) ||

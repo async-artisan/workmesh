@@ -134,6 +134,7 @@ export function App() {
     approvals: 0,
     changes: 0,
     readyTasks: 0,
+    followups: 0,
     total: 0,
   });
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -208,7 +209,7 @@ export function App() {
   // 在子页面开始加载前取消旧账号的快照请求并清空缓存。
   useLayoutEffect(() => {
     invalidateWorkbenchSnapshot();
-    setTodoCounts({ signOffs: 0, approvals: 0, changes: 0, readyTasks: 0, total: 0 });
+    setTodoCounts({ signOffs: 0, approvals: 0, changes: 0, readyTasks: 0, followups: 0, total: 0 });
     setRecentActivity([]);
     setTodoLoading(false);
     setActivityLoading(false);

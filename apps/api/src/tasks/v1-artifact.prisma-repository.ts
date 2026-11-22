@@ -1,11 +1,19 @@
 import { Injectable } from '@nestjs/common';
+import { V1AuthorizationService } from '../auth/v1-authorization';
+import { V1AuthorizationPrismaRepository } from '../auth/v1-authorization.prisma-repository';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   isSerializationOrDeadlockConflict,
   runWithSerializableRetry,
 } from '../prisma/serializable-retry';
 import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
-import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
+import {
+  PROTOTYPE_MEDIA_TYPE,
+  V1_ERROR_CODES,
+  WorkmeshError,
+  type Scope,
+  workflowRequiresPrototype,
+} from '@workmesh/shared';
 import { randomUUID } from 'node:crypto';
 import { PrismaClient as V1PrismaClient } from '../../../node_modules/.prisma/workmesh-v1-client';
 type V1TransactionClient = Omit<
@@ -31,6 +39,12 @@ import {
 } from './v1-artifact.repository';
 import type { V1TaskSnapshot } from './v1-task.repository';
 import { readCodeEvidenceDiagnostics } from './v1-code-evidence-diagnostics.reader';
+import {
+  isCurrentPrototypeBasis,
+  prototypeKnowledgeBaseId,
+  readBoundPrototype,
+  readPrototypeArchive,
+} from './v1-prototype';
 
 function claimScopeKeyOf(userId: string, credentialId: string | null): string {
   return credentialId ? `agent:${credentialId}` : `user:${userId}`;
@@ -120,6 +134,16 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
       storage: 'HOSTED',
       bytes: Buffer.from(artifact.bodyBytes),
     };
+  }
+
+  async findPrototypeArchive(projectId: string, setId: string) {
+    return this.prisma.$transaction((tx) => readPrototypeArchive(tx, projectId, setId), {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    });
+  }
+
+  findPrototypeKnowledgeBaseId(projectId: string, snapshotId: string) {
+    return prototypeKnowledgeBaseId(this.prisma, projectId, snapshotId);
   }
 
   async findCodeReviewEvidence(
@@ -213,6 +237,14 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
               expectedVersion: input.expectedVersion,
               currentVersion: task.version,
             },
+            409,
+          );
+
+        if (task.workStatus !== 'ACTIVE')
+          throw new WorkmeshError(
+            V1_ERROR_CODES.RESOURCE_CONFLICT,
+            'TASK_WORK_NOT_ACTIVE',
+            { taskId: task.id, workStatus: task.workStatus },
             409,
           );
 
@@ -323,6 +355,65 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
             );
         }
 
+        const revision = await tx.workflowRevision.findUnique({
+          where: { id: snapshot.workflowDefinitionRevisionId },
+          select: { definition: true },
+        });
+        const required = workflowRequiresPrototype(revision?.definition, task.stepKey);
+        const prototypes = input.items.filter((item) => item.mediaType === PROTOTYPE_MEDIA_TYPE);
+        const [prototype] = prototypes;
+        if (required || prototype) {
+          if (!required || !prototype)
+            throw new WorkmeshError(
+              V1_ERROR_CODES.ARTIFACT_INVALID,
+              required ? 'PROTOTYPE_REQUIRED' : 'PROTOTYPE_NOT_CONFIGURED',
+              { taskId: task.id },
+              422,
+            );
+          const evidence =
+            prototypes.length === 1 && (await readBoundPrototype(snapshot, prototype));
+          if (!evidence)
+            throw new WorkmeshError(
+              V1_ERROR_CODES.ARTIFACT_INVALID,
+              'PROTOTYPE_BUNDLE_OR_BINDING_INVALID',
+              { taskId: task.id },
+              422,
+            );
+          if (!(await isCurrentPrototypeBasis(tx, snapshot, evidence)))
+            throw new WorkmeshError(
+              V1_ERROR_CODES.BASELINE_STALE,
+              'PROTOTYPE_PRD_STALE',
+              { taskId: task.id },
+              409,
+            );
+          const kb = await prototypeKnowledgeBaseId(tx, task.projectId, snapshot.id);
+          const authorization = new V1AuthorizationService(
+            V1AuthorizationPrismaRepository.forTransaction(tx),
+          );
+          const { kind, roleId, scopeSnapshot } = input.actorStamp;
+          if (
+            !kb ||
+            !(
+              await authorization.resolveKnowledgeAccess(
+                {
+                  kind,
+                  userId: input.actorUserId,
+                  projectId: task.projectId,
+                  roleIds: roleId ? [roleId] : [],
+                  scopes: scopeSnapshot as Scope[],
+                },
+                kb,
+              )
+            ).canRead
+          )
+            throw new WorkmeshError(
+              V1_ERROR_CODES.RESOURCE_NOT_FOUND,
+              'PROTOTYPE_NOT_READABLE',
+              undefined,
+              404,
+            );
+        }
+
         const stamp = await tx.principalStamp.create({
           data: {
             kind: input.actorStamp.kind,
@@ -395,10 +486,6 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
         }
         if (itemRows.length > 0) await tx.artifactSetItem.createMany({ data: itemRows });
 
-        const revision = await tx.workflowRevision.findUnique({
-          where: { id: snapshot.workflowDefinitionRevisionId },
-          select: { definition: true },
-        });
         const reviewKind = revision
           ? acceptanceReviewKindOf(revision.definition, task.stepKey)
           : null;
@@ -462,6 +549,7 @@ export class V1ArtifactPrismaRepository implements V1ArtifactRepository {
             version: input.expectedVersion,
             generation: task.generation,
             currentClaimId: activeClaim.id,
+            workStatus: 'ACTIVE',
           },
           data: {
             version: { increment: 1 },

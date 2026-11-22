@@ -278,6 +278,21 @@ function repository(state: State): V1PublicationRepository {
       // rev-2 的作者不是当前评审者，对只有 READ 的主体必须过滤掉
       return Object.values(revs).filter((item) => item.documentId === documentId);
     },
+    async listRevisionsForDocuments(documents) {
+      const result = new Map();
+      for (const document of documents) {
+        const revisions = await this.listRevisions(document.id);
+        result.set(
+          document.id,
+          revisions.map((revision) => {
+            const item = revision as V1RevisionView;
+            const { bodyBytes: _bodyBytes, ...summary } = item;
+            return summary;
+          }),
+        );
+      }
+      return result;
+    },
     async isAssignedReviewer(revisionId, userId) {
       // bob 只被指派为 rev-1 的评审者
       return revisionId === 'rev-1' && state.reviewers.includes(userId);

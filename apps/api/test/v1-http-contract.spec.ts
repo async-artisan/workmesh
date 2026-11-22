@@ -391,6 +391,19 @@ class InMemoryPublicationRepo implements V1PublicationRepository {
   async listRevisions(documentId: string): Promise<V1RevisionView[]> {
     return [...this.revisions.values()].filter((item) => item.documentId === documentId);
   }
+  async listRevisionsForDocuments(
+    documents: readonly Pick<
+      V1DocumentView,
+      'id' | 'knowledgeBaseId' | 'projectId' | 'currentPublishedRevisionId'
+    >[],
+  ) {
+    return new Map(
+      documents.map((document) => [
+        document.id,
+        [...this.revisions.values()].filter((item) => item.documentId === document.id),
+      ]),
+    );
+  }
   async isAssignedReviewer(revisionId: string, userId: string): Promise<boolean> {
     return (this.reviewerMap.get(revisionId) ?? []).includes(userId);
   }

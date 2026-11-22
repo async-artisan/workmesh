@@ -187,6 +187,13 @@ export interface V1PublicationRepository {
   findRevision(revisionId: string): Promise<V1RevisionView | null>;
   /** 全部修订元数据，保持历史完整性；SQL 不读取正文。 */
   listRevisions(documentId: string): Promise<V1RevisionSnapshot[]>;
+  /** 批量读取文档修订，供项目文档列表避免逐文档查询。 */
+  listRevisionsForDocuments(
+    documents: readonly Pick<
+      V1DocumentView,
+      'id' | 'knowledgeBaseId' | 'projectId' | 'currentPublishedRevisionId'
+    >[],
+  ): Promise<Map<string, V1RevisionSnapshot[]>>;
   isAssignedReviewer(revisionId: string, userId: string): Promise<boolean>;
   /** 与单修订明确评审者判定等价；仅返回给定集合中分配给该用户的修订 ID。 */
   listAssignedReviewerRevisionIds(
@@ -361,24 +368,46 @@ export class V1PublicationService {
       ? Math.min(Math.max(query.limit ?? 20, 1), 100)
       : 20;
     const page = await this.repository.listDocuments(projectId, { ...query, limit });
-    const items: V1DocumentDetail[] = [];
-    for (const document of page.items) {
-      const access = await this.authorization.resolveKnowledgeAccess(
-        principal,
-        document.knowledgeBaseId,
-      );
-      if (!access.canRead) continue;
-      const revisions = await this.filterVisible(
+    const accessByKnowledgeBase = new Map<
+      string,
+      Awaited<ReturnType<V1AuthorizationService['resolveKnowledgeAccess']>>
+    >();
+    await Promise.all(
+      [...new Set(page.items.map((document) => document.knowledgeBaseId))].map(
+        async (knowledgeBaseId) => {
+          accessByKnowledgeBase.set(
+            knowledgeBaseId,
+            await this.authorization.resolveKnowledgeAccess(principal, knowledgeBaseId),
+          );
+        },
+      ),
+    );
+    const readableDocuments = page.items.filter(
+      (document) => accessByKnowledgeBase.get(document.knowledgeBaseId)?.canRead,
+    );
+    const revisionsByDocument = await this.repository.listRevisionsForDocuments(readableDocuments);
+    const revisionIds = readableDocuments.flatMap(
+      (document) => revisionsByDocument.get(document.id)?.map((revision) => revision.id) ?? [],
+    );
+    const assignedRevisionIds = new Set(
+      revisionIds.length === 0
+        ? []
+        : await this.repository.listAssignedReviewerRevisionIds(revisionIds, principal.userId),
+    );
+    const items = readableDocuments.map((document) => {
+      const access = accessByKnowledgeBase.get(document.knowledgeBaseId)!;
+      const revisions = this.filterVisibleWithAssignments(
         principal,
         access,
-        await this.repository.listRevisions(document.id),
+        revisionsByDocument.get(document.id) ?? [],
+        assignedRevisionIds,
       );
-      items.push({
+      return {
         document,
         revisions,
         publishedRevision: revisions.find((revision) => revision.state === 'PUBLISHED') ?? null,
-      });
-    }
+      };
+    });
     return { items, nextCursor: page.nextCursor };
   }
 
@@ -902,6 +931,15 @@ export class V1PublicationService {
         principal.userId,
       ),
     );
+    return this.filterVisibleWithAssignments(principal, access, revisions, assignedRevisionIds);
+  }
+
+  private filterVisibleWithAssignments(
+    principal: Principal,
+    access: Awaited<ReturnType<V1AuthorizationService['resolveKnowledgeAccess']>>,
+    revisions: V1RevisionSnapshot[],
+    assignedRevisionIds: ReadonlySet<string>,
+  ): V1RevisionSnapshot[] {
     const visible: V1RevisionSnapshot[] = [];
     for (const revision of revisions) {
       const isAuthor = revision.createdBy === principal.userId;

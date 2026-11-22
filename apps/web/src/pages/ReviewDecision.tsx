@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
+import {
+  matchesPrototypeBasis,
+  PROTOTYPE_MEDIA_TYPE,
+  sha256Bytes,
+  verifyPrototypeBundle,
+} from '@workmesh/shared';
 import { ApiError, formatApiError } from '../api/client';
 import { formatDateTime } from '../lib/datetime';
 import {
@@ -26,6 +32,7 @@ import type { DecisionArtifactSummary, DecisionSummaryData } from '../components
 import { EmptyState } from '../components/EmptyState';
 import { FullValueDisclosure } from '../components/FullValueDisclosure';
 import { ReviewDiscussions, type ReviewDiscussionSummary } from '../components/ReviewDiscussions';
+import { ReviewRework } from '../components/ReviewRework';
 import { AcceptanceEvidenceMatrix } from '../components/AcceptanceEvidenceMatrix';
 import { CodeEvidenceStatus } from '../components/CodeEvidenceStatus';
 import { VerificationEvidencePanel } from '../components/VerificationEvidencePanel';
@@ -355,6 +362,40 @@ export function ReviewDecision({
     URL.revokeObjectURL(url);
   }
 
+  async function downloadPrototype(artifact: ArtifactSetView['artifacts'][number]) {
+    const archive = artifactSet?.prototype;
+    if (!artifactSet || !archive || archive.artifactId !== artifact.id) return;
+    const identity = viewIdentity;
+    try {
+      // Re-read authorization and the original bytes on each download.
+      const content = await artifactApi.content(artifactSet.id, artifact.id);
+      const bundle = Uint8Array.from(atob(content.bodyBase64), (char) => char.charCodeAt(0));
+      const verified = await verifyPrototypeBundle(bundle);
+      if (identity !== viewIdentityRef.current) return;
+      if (
+        content.artifactId !== artifact.id ||
+        content.mediaType !== PROTOTYPE_MEDIA_TYPE ||
+        bundle.length !== artifact.byteLength ||
+        (await sha256Bytes(bundle)) !== artifact.sha256 ||
+        !verified ||
+        !matchesPrototypeBasis(verified, archive) ||
+        verified.prototypeSha256 !== archive.prototypeSha256
+      )
+        throw new Error('下载内容与归档摘要不一致');
+      if (identity !== viewIdentityRef.current || typeof URL.createObjectURL !== 'function') return;
+      const url = URL.createObjectURL(
+        new Blob([new Uint8Array(verified.bytes)], { type: 'application/octet-stream' }),
+      );
+      const anchor = window.document.createElement('a');
+      anchor.href = url;
+      anchor.download = `prototype-${verified.prototypeSha256.slice(0, 12)}.html`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (caught) {
+      if (identity === viewIdentityRef.current) setError(formatApiError(caught));
+    }
+  }
+
   async function openArtifact(artifact: ArtifactSetView['artifacts'][number]) {
     const value = await fetchArtifactContent(artifact);
     if (!value || typeof URL.createObjectURL !== 'function') return;
@@ -383,6 +424,7 @@ export function ReviewDecision({
       setArtifactSet(value);
       setArtifactContents({});
       setContext('artifactSet', { status: 'loaded' });
+      return value;
     } catch (caught) {
       if (!alive()) return;
       setContext('artifactSet', toContextState(caught));
@@ -408,6 +450,7 @@ export function ReviewDecision({
     reviewValue: ReviewView,
     requirementId: string | null,
     alive: () => boolean = () => true,
+    boundPrototype?: ArtifactSetView['prototype'],
   ) {
     if (!alive()) return;
     const requestId = ++prdContextRequestRef.current;
@@ -415,13 +458,28 @@ export function ReviewDecision({
     if (!current()) return;
     setAcceptance([]);
     setAcceptancePrdRevisionId(null);
-    if (!requirementId) {
+    if (boundPrototype === null) {
+      setContext('prd', {
+        status: 'forbidden',
+        error: { message: '原型的绑定 PRD 无法核对或不可读。' },
+      });
+      return;
+    }
+    if (!requirementId && !boundPrototype) {
       setContext('prd', { status: 'empty' });
       return;
     }
     setContext('prd', { status: 'loading' });
     try {
-      const page = await documentApi.publishedPrds(reviewValue.projectId, requirementId);
+      if (boundPrototype) {
+        if (!Array.isArray(boundPrototype.prdAcceptance) || !boundPrototype.prdAcceptance.length)
+          throw new Error('无法核对原型绑定的 PRD 验收条款。');
+        setAcceptance(boundPrototype.prdAcceptance);
+        setAcceptancePrdRevisionId(boundPrototype.prdRevisionId);
+        setContext('prd', { status: 'loaded' });
+        return;
+      }
+      const page = await documentApi.publishedPrds(reviewValue.projectId, requirementId!);
       if (!current()) return;
       if (!Number.isSafeInteger(page.total) || page.total < 0 || !Array.isArray(page.items))
         throw new Error('PRD 概要读取结果不完整，无法确认验收范围，请刷新后重试。');
@@ -468,6 +526,7 @@ export function ReviewDecision({
   async function loadRequirementContext(
     reviewValue: ReviewView,
     alive: () => boolean = () => true,
+    boundPrototype?: ArtifactSetView['prototype'],
   ) {
     if (!alive()) return;
     const requestId = ++requirementContextRequestRef.current;
@@ -501,7 +560,7 @@ export function ReviewDecision({
           null,
       );
       setContext('requirement', { status: 'loaded' });
-      await loadPrdContext(reviewValue, requirementDetail.requirement.id, current);
+      await loadPrdContext(reviewValue, requirementDetail.requirement.id, current, boundPrototype);
     } catch (caught) {
       if (!current()) return;
       setContext('requirement', toContextState(caught));
@@ -569,12 +628,12 @@ export function ReviewDecision({
       }
 
       if (value.artifactSetId || value.taskId) {
-        await loadArtifactSetContext(value, isAlive);
+        const set = await loadArtifactSetContext(value, isAlive);
         if (!alive) return;
         // 仓库与 PRD 都是补充证据；并行读取，失败只影响各自上下文卡片。
         await Promise.all([
           loadRepositoryContext(value, isAlive),
-          loadRequirementContext(value, isAlive),
+          loadRequirementContext(value, isAlive, set?.prototype),
         ]);
         return;
       }
@@ -787,6 +846,10 @@ export function ReviewDecision({
   const codeReviewMissing = Boolean(
     artifactSet?.codeReview?.required && !artifactSet.codeReview.acceptable,
   );
+  const prototype = artifactSet?.prototype;
+  const prototypeUnavailable =
+    artifactSet?.artifacts.some((artifact) => artifact.mediaType === PROTOTYPE_MEDIA_TYPE) &&
+    prototype?.applicability !== 'CURRENT';
   const hasDocumentEvidence = Boolean(content);
   const hasArtifactEvidence = Boolean(artifactSet && artifactSet.artifacts.length > 0);
   const evidenceAbsent =
@@ -879,7 +942,14 @@ export function ReviewDecision({
     summaryArtifacts.push({ label: '验收标准', detail: `${acceptanceCount} 项` });
   }
   for (const artifact of artifactSet?.artifacts ?? []) {
-    summaryArtifacts.push(artifactSummaryOf(artifact));
+    summaryArtifacts.push(
+      prototype?.artifactId === artifact.id
+        ? {
+            label: '原型（静态核对，不代表功能通过）',
+            detail: `PRD ${shortDigest(prototype.prdSha256)} · HTML ${shortDigest(prototype.prototypeSha256)}`,
+          }
+        : artifactSummaryOf(artifact),
+    );
   }
   if (summaryArtifacts.length === 0 && content) {
     summaryArtifacts.push({ label: '文档正文', detail: `${content.text.length} 字符` });
@@ -890,11 +960,12 @@ export function ReviewDecision({
     decision: DecisionValue;
     comment: string;
   }): DecisionSummaryData {
-    const roleSuffix = review!.role?.title
-      ? ` · ${review!.role.title}`
-      : value.slot.requiredRoleId
-        ? ' · 按角色指派'
-        : ' · 按个人指派';
+    const roleSuffix =
+      !prototype && review!.role?.title
+        ? ` · ${review!.role.title}`
+        : value.slot.requiredRoleId
+          ? ' · 按角色指派'
+          : ' · 按个人指派';
     return {
       decision: value.decision,
       subject: contextRequirementLabel || revision?.title || subjectLabel,
@@ -956,7 +1027,17 @@ export function ReviewDecision({
   }
 
   function retryArtifactSet() {
-    if (review) void loadArtifactSetContext(review);
+    const current = () => viewIdentityRef.current === viewIdentity;
+    if (review)
+      void loadArtifactSetContext(review, current).then((set) => {
+        if (set?.prototype !== undefined && current())
+          return loadPrdContext(
+            review,
+            requirement?.id ?? review.requirement?.id ?? null,
+            current,
+            set.prototype,
+          );
+      });
   }
 
   function retryRepositories() {
@@ -964,11 +1045,25 @@ export function ReviewDecision({
   }
 
   function retryRequirement() {
-    if (review) void loadRequirementContext(review);
+    if (review)
+      void loadRequirementContext(
+        review,
+        () => viewIdentityRef.current === viewIdentity,
+        artifactSet?.prototype,
+      );
   }
 
   function retryPrd() {
-    if (review) void loadPrdContext(review, requirement?.id ?? review.requirement?.id ?? null);
+    if (artifactSet?.prototype !== undefined) {
+      retryArtifactSet();
+      return;
+    }
+    if (review)
+      void loadPrdContext(
+        review,
+        requirement?.id ?? review.requirement?.id ?? null,
+        () => viewIdentityRef.current === viewIdentity,
+      );
   }
 
   const nextStepBlockedByComment =
@@ -979,6 +1074,13 @@ export function ReviewDecision({
   const nextStepBlockedByEvidenceLoading =
     decision === 'APPROVE' && reviewRequiresCompleteEvidence(review.kind) && criticalLoading;
   const nextStepBlockedByCodeReview = decision === 'APPROVE' && codeReviewMissing;
+  const nextStepBlockedByPrototype =
+    decision === 'APPROVE' &&
+    Boolean(
+      prototypeUnavailable ||
+      (prototype &&
+        (contexts.prd.status !== 'loaded' || acceptancePrdRevisionId !== prototype.prdRevisionId)),
+    );
 
   function startDecision(slot: ReviewSlot) {
     setActiveSlot(slot);
@@ -1040,14 +1142,16 @@ export function ReviewDecision({
               nextStepBlockedByEvidence ||
               nextStepBlockedByEvidenceLoad ||
               nextStepBlockedByEvidenceLoading ||
-              nextStepBlockedByCodeReview
+              nextStepBlockedByCodeReview ||
+              nextStepBlockedByPrototype
             }
             aria-describedby={
               nextStepBlockedByComment ||
               nextStepBlockedByEvidence ||
               nextStepBlockedByEvidenceLoad ||
               nextStepBlockedByEvidenceLoading ||
-              nextStepBlockedByCodeReview
+              nextStepBlockedByCodeReview ||
+              nextStepBlockedByPrototype
                 ? 'review-next-step-blocked'
                 : undefined
             }
@@ -1071,17 +1175,20 @@ export function ReviewDecision({
           nextStepBlockedByEvidence ||
           nextStepBlockedByEvidenceLoad ||
           nextStepBlockedByEvidenceLoading ||
-          nextStepBlockedByCodeReview) && (
+          nextStepBlockedByCodeReview ||
+          nextStepBlockedByPrototype) && (
           <p className="task-row-meta" id="review-next-step-blocked">
-            {nextStepBlockedByCodeReview
-              ? '代码评审证据缺失：批准会被服务端拒绝，请改为“要求修改”，或先补充代码评审证据。'
-              : nextStepBlockedByEvidenceLoad
-                ? '完整正文尚未加载：请先加载完整正文或重试；加载成功前不能批准。'
-                : nextStepBlockedByEvidenceLoading
-                  ? '正在读取证据完整性，请稍候再进入确认。'
-                  : nextStepBlockedByEvidence
-                    ? '证据不完整：请先勾选“我已知晓证据不完整，仍继续批准”。'
-                    : '要求修改或驳回时必须填写说明。'}
+            {nextStepBlockedByPrototype
+              ? '原型归档无权读取、无法核对或已经失效，不能批准。'
+              : nextStepBlockedByCodeReview
+                ? '代码评审证据缺失：批准会被服务端拒绝，请改为“要求修改”，或先补充代码评审证据。'
+                : nextStepBlockedByEvidenceLoad
+                  ? '完整正文尚未加载：请先加载完整正文或重试；加载成功前不能批准。'
+                  : nextStepBlockedByEvidenceLoading
+                    ? '正在读取证据完整性，请稍候再进入确认。'
+                    : nextStepBlockedByEvidence
+                      ? '证据不完整：请先勾选“我已知晓证据不完整，仍继续批准”。'
+                      : '要求修改或驳回时必须填写说明。'}
           </p>
         )}
       </>
@@ -1238,6 +1345,17 @@ export function ReviewDecision({
             )}
           </div>
 
+          {(review.kind === 'TASK_ACCEPTANCE' || review.kind === 'RELEASE_ACCEPTANCE') &&
+            review.taskId &&
+            review.artifactSetId && (
+              <ReviewRework
+                key={`${user?.id}:${review.id}:${review.subjectDigest}`}
+                reviewId={review.id}
+                projectId={review.projectId}
+                subjectDigest={review.subjectDigest}
+                refreshKey={currentDiscussionSummary?.refreshKey ?? 0}
+              />
+            )}
           <ReviewDiscussions
             key={`${user?.id}:${review.id}`}
             reviewId={review.id}
@@ -1315,6 +1433,56 @@ export function ReviewDecision({
                   </div>
                   <div className="artifact-group">
                     {artifactSet.artifacts.map((artifact) => {
+                      if (artifact.mediaType === PROTOTYPE_MEDIA_TYPE)
+                        return (
+                          <section
+                            key={artifact.id}
+                            className="task-row review-artifact-row"
+                            aria-label="原型验收归档"
+                          >
+                            <div className="task-row-main">
+                              <strong>原型验收归档</strong>
+                              {prototype?.artifactId === artifact.id ? (
+                                <>
+                                  <p>
+                                    {prototype.applicability === 'CURRENT'
+                                      ? '当前交付：服务端已核对结构、摘要及已发布 PRD 绑定。'
+                                      : '历史交付：结构和摘要可核对，不适用于当前任务或 PRD。'}
+                                  </p>
+                                  <p className="task-row-meta">
+                                    只验证字节与绑定，未运行页面；产品与 QA 按下方槽位分别决定。
+                                  </p>
+                                  <FullValueDisclosure
+                                    label="PRD 修订"
+                                    value={prototype.prdRevisionId}
+                                    preview={prototype.prdRevisionId}
+                                  />
+                                  <FullValueDisclosure
+                                    label="PRD SHA-256"
+                                    value={prototype.prdSha256}
+                                    preview={shortDigest(prototype.prdSha256)}
+                                  />
+                                  <FullValueDisclosure
+                                    label="原型 SHA-256"
+                                    value={prototype.prototypeSha256}
+                                    preview={shortDigest(prototype.prototypeSha256)}
+                                  />
+                                  <p>
+                                    <button
+                                      type="button"
+                                      className="ghost"
+                                      onClick={() => void downloadPrototype(artifact)}
+                                    >
+                                      下载原型 HTML
+                                    </button>
+                                  </p>
+                                </>
+                              ) : (
+                                <p>原型绑定无法核对或没有基线读取权限。</p>
+                              )}
+                            </div>
+                          </section>
+                        );
                       const repository = repositoryOf(artifact);
                       const passedChecks = artifact.checks.filter((check) => check.passed).length;
                       const repoUrl =
@@ -1549,7 +1717,8 @@ export function ReviewDecision({
                 (requirement?.code ?? review.requirement?.code) && review.taskId
                   ? '/requirements/' +
                     encodeURIComponent((requirement?.code ?? review.requirement?.code)!) +
-                    '?tab=tasks&taskId=' + encodeURIComponent(review.taskId)
+                    '?tab=tasks&taskId=' +
+                    encodeURIComponent(review.taskId)
                   : undefined
               }
             />
@@ -1572,7 +1741,8 @@ export function ReviewDecision({
                   (requirement?.code ?? review.requirement?.code) && review.taskId
                     ? '/requirements/' +
                       encodeURIComponent((requirement?.code ?? review.requirement?.code)!) +
-                      '?tab=tasks&taskId=' + encodeURIComponent(review.taskId)
+                      '?tab=tasks&taskId=' +
+                      encodeURIComponent(review.taskId)
                     : undefined
                 }
               />
@@ -1702,7 +1872,7 @@ export function ReviewDecision({
                 <div className="detail-card">
                   <div className="detail-card-head">
                     <h3>
-                      验收标准<small>已发布 PRD</small>
+                      验收标准<small>{prototype ? '原型绑定的 PRD' : '已发布 PRD'}</small>
                     </h3>
                   </div>
                   <AcceptanceEvidenceMatrix

@@ -52,10 +52,10 @@ export function renderWorkspaceRecovery(result: WorkspaceRecoverReport): void {
   console.log(`下一步：${result.nextAction}`);
 }
 
-export function registerWorkspaceCommands(program: Command): void {
+export function registerWorkspaceCommands(program: Command): Command {
   const workspaceCommand = program
     .command('workspace')
-    .description('项目工作区：init / discover / bind / status / recover / migrate');
+    .description('项目工作区：init / discover / bind / onboard / status / recover / migrate');
 
   function workspaceRootOf(options: Options, raw: Options): string {
     return str(raw, 'root') ?? workspaceDirOf(options);
@@ -395,4 +395,5 @@ export function registerWorkspaceCommands(program: Command): void {
       console.log(result.nextAction);
     });
   });
+  return workspaceCommand;
 }

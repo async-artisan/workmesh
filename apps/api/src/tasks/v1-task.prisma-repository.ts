@@ -13,6 +13,7 @@ type V1TransactionClient = Omit<
 >;
 
 import { assertWorkflowInstanceActive, taskReleasePatch } from './v1-task-consistency-policy';
+import { assertClarificationCanResume, CLARIFICATION_TASK } from './v1-clarification.policy';
 import {
   type V1ClaimInput,
   type V1ReleaseInput,
@@ -438,7 +439,10 @@ export class V1TaskPrismaRepository implements V1TaskRepository {
       );
     return this.prisma.$transaction(
       async (tx) => {
-        const task = await tx.task.findUnique({ where: { id: input.taskId } });
+        const task = await tx.task.findUnique({
+          where: { id: input.taskId },
+          include: CLARIFICATION_TASK,
+        });
         if (!task)
           throw new WorkmeshError(
             V1_ERROR_CODES.RESOURCE_NOT_FOUND,
@@ -490,10 +494,12 @@ export class V1TaskPrismaRepository implements V1TaskRepository {
             409,
           );
 
+        if (input.workStatus === 'ACTIVE') await assertClarificationCanResume(tx, task);
         await tx.task.update({
           where: { id: task.id },
           data: {
             workStatus: input.workStatus as Prisma.TaskUpdateInput['workStatus'],
+            clarificationBlockId: null,
             version: { increment: 1 },
           },
         });

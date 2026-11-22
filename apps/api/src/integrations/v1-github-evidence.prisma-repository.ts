@@ -3,7 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { createHash, randomBytes } from 'node:crypto';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import { readCodeEvidenceDiagnosticsInTransaction } from '../tasks/v1-code-evidence-diagnostics.reader';
-import { codeEvidenceReviewReasons } from '../tasks/v1-code-evidence-provenance';
+import { findApprovedCodeEvidenceForHead } from '../tasks/v1-code-evidence-provenance';
 import {
   Prisma,
   type CodeReviewEvidence,
@@ -22,6 +22,8 @@ import {
   type V1VersionedTicketRecord,
   type V1WebhookReceiptRecord,
 } from './v1-github-evidence.repository';
+
+const EVIDENCE_REVIEW_PAGE_SIZE = 1000;
 
 @Injectable()
 export class V1GithubEvidencePrismaRepository implements V1GithubEvidenceRepository {
@@ -168,28 +170,56 @@ export class V1GithubEvidencePrismaRepository implements V1GithubEvidenceReposit
     changeRequestId: string,
     headSha: string,
   ): Promise<V1CodeReviewEvidenceRecord | null> {
-    const rows = await this.prisma.codeReviewEvidence.findMany({
-      where: { projectId, repositoryId, changeRequestId, preparedSecretHash: null },
-      include: {
-        receipt: { select: { projectId: true, source: true, signatureValid: true, status: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 1001,
-    });
-    if (rows.length > 1000) return null;
-    const reviews = rows.map((row) => ({
-      ...row,
-      receipt:
-        row.receipt?.projectId === projectId && row.receipt.source === 'GITHUB'
-          ? row.receipt
-          : null,
-    }));
-    const row = reviews.find(
-      (item) =>
-        item.headSha === headSha &&
-        codeEvidenceReviewReasons(item, reviews, { repositoryId, headSha }).length === 0,
+    const row = await this.prisma.$transaction(
+      (tx) =>
+        findApprovedCodeEvidenceForHead(
+          this.reviewPages(tx, projectId, repositoryId, changeRequestId),
+          { repositoryId, changeRequestId, headSha },
+        ),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
     return row ? this.toEvidence(row) : null;
+  }
+
+  private async *reviewPages(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    repositoryId: string,
+    changeRequestId: string,
+  ): AsyncGenerator<
+    CodeReviewEvidence & {
+      receipt: {
+        projectId: string;
+        source: string;
+        signatureValid: boolean;
+        status: string;
+      } | null;
+    }
+  > {
+    let cursor: { id: string } | undefined;
+    for (;;) {
+      const page = await tx.codeReviewEvidence.findMany({
+        where: { projectId, repositoryId, changeRequestId, preparedSecretHash: null },
+        include: {
+          receipt: {
+            select: { projectId: true, source: true, signatureValid: true, status: true },
+          },
+        },
+        orderBy: { id: 'desc' },
+        take: EVIDENCE_REVIEW_PAGE_SIZE,
+        ...(cursor ? { skip: 1, cursor } : {}),
+      });
+      for (const row of page)
+        yield {
+          ...row,
+          receipt:
+            row.receipt?.projectId === projectId && row.receipt.source === 'GITHUB'
+              ? row.receipt
+              : null,
+        };
+      if (page.length < EVIDENCE_REVIEW_PAGE_SIZE) return;
+      cursor = { id: page[page.length - 1]!.id };
+    }
   }
 
   async createVersionedTicket(

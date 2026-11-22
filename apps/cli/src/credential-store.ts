@@ -87,7 +87,16 @@ function assertCredential(value: unknown): asserts value is AgentCredential {
     record.scopes.some((scope) => typeof scope !== 'string' || !SCOPE.test(scope))
   )
     throw new CliError('CREDENTIAL_STORE_UNSAFE', '凭据 scopes 非法');
-  if (typeof record.createdAt !== 'string' || typeof record.expiresAt !== 'string')
+  if (
+    typeof record.createdAt !== 'string' ||
+    typeof record.expiresAt !== 'string' ||
+    !Number.isFinite(Date.parse(record.createdAt)) ||
+    !Number.isFinite(Date.parse(record.expiresAt))
+  )
+    throw new CliError('CREDENTIAL_STORE_UNSAFE', '凭据时间字段非法');
+  const createdAt = Date.parse(record.createdAt);
+  const expiresAt = Date.parse(record.expiresAt);
+  if (!Number.isFinite(createdAt) || !Number.isFinite(expiresAt) || expiresAt <= createdAt)
     throw new CliError('CREDENTIAL_STORE_UNSAFE', '凭据时间字段非法');
 }
 

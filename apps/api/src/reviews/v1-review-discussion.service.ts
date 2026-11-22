@@ -17,6 +17,7 @@ import {
 } from '../common/v1-idempotency';
 import { PrismaService } from '../prisma/prisma.service';
 import { V1ReviewService } from './v1-review.service';
+import { readReviewReworkContext } from './v1-review-rework';
 import {
   canManageDiscussion,
   decodeDiscussionCursor,
@@ -155,6 +156,29 @@ export class V1ReviewDiscussionService {
     const review = await this.reviews.getReview(principal, reviewId);
     await this.authorization.requireScope(principal, review.projectId, 'review:read');
     return review;
+  }
+
+  async reworkContext(principal: V1Principal, reviewId: string) {
+    const review = await this.accessible(principal, reviewId);
+    if (principal.kind !== 'HUMAN' || !review.taskId || !review.artifactSetId) return null;
+    return this.prisma.$transaction(
+      async (tx) => {
+        await this.authorization.resolveProjectContext(
+          principal,
+          review.projectId,
+          'read',
+          V1AuthorizationPrismaRepository.forTransaction(tx),
+        );
+        return readReviewReworkContext(
+          tx,
+          this.authorization,
+          principal,
+          review.projectId,
+          reviewId,
+        );
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
   }
 
   async list(principal: V1Principal, reviewId: string, cursor?: string) {

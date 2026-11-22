@@ -3,6 +3,7 @@ import {
   aggregateQualityResults,
   getQualityEvidenceLinkIssues,
   parseJsonStrict,
+  PROTOTYPE_MEDIA_TYPE,
   sameQualityBasis,
   type QualityBundle,
   type QualityCaseRevision,
@@ -57,6 +58,7 @@ export type AcceptanceEvidenceRow = {
 export function isQualityJsonCandidate(artifact: ArtifactView): boolean {
   if (artifact.storage !== 'HOSTED') return false;
   const mediaType = artifact.mediaType.split(';', 1)[0].trim().toLowerCase();
+  if (mediaType === PROTOTYPE_MEDIA_TYPE) return false;
   return (
     mediaType === 'application/json' ||
     mediaType.endsWith('+json') ||

@@ -6,22 +6,40 @@ describe('notification meaning and destinations', () => {
   it('counts only viewer-assigned open slots and explicitly claimable tasks', () => {
     const snapshot = {
       reviews: [
-        { kind: 'TASK_ACCEPTANCE', slots: [{ viewerCanDecide: true, decided: false }] },
+        {
+          kind: 'TASK_ACCEPTANCE',
+          status: 'OPEN',
+          slots: [{ viewerCanDecide: true, decided: false }],
+        },
         {
           kind: 'TASK_ARTIFACT_SET',
+          status: 'OPEN',
           slots: [
             { viewerCanDecide: true, decided: false },
             { viewerCanDecide: true, decided: false },
           ],
         },
-        { kind: 'TASK_ACCEPTANCE', slots: [{ viewerCanDecide: false, decided: false }] },
-        { kind: 'TASK_ACCEPTANCE', slots: [{ viewerCanDecide: true, decided: true }] },
+        {
+          kind: 'TASK_ACCEPTANCE',
+          status: 'OPEN',
+          slots: [{ viewerCanDecide: false, decided: false }],
+        },
+        {
+          kind: 'TASK_ACCEPTANCE',
+          status: 'OPEN',
+          slots: [{ viewerCanDecide: true, decided: true }],
+        },
       ],
       changes: [{}],
       readyTasks: [
-        { claimEligibility: { canClaim: true } },
+        { taskId: 'rework', claimEligibility: { canClaim: true } },
+        { taskId: 'new', claimEligibility: { canClaim: true } },
         { claimEligibility: { canClaim: false } },
         {},
+      ],
+      followups: [
+        { taskId: 'rework', kind: 'REWORK', actionable: true },
+        { taskId: 'asked', kind: 'CLARIFICATION', actionable: false },
       ],
       counts: { reviews: 4, changes: 5, readyTasks: 3, total: 12 },
     } as unknown as WorkbenchSnapshot;
@@ -30,7 +48,8 @@ describe('notification meaning and destinations', () => {
       approvals: 1,
       changes: 1,
       readyTasks: 1,
-      total: 4,
+      followups: 1,
+      total: 5,
     });
   });
 

@@ -1,20 +1,27 @@
 import { Injectable } from '@nestjs/common';
 import {
   workflowStepDisplayNameOf,
+  V1_ERROR_CODES,
+  WorkmeshError,
   type Principal,
   type TaskClaimEligibility,
   type ChangeGuidance,
   type WorkbenchCoverage,
   type WorkbenchReviewAttention,
   type WorkbenchStreamCoverage,
+  type WorkbenchTaskFollowup,
 } from '@workmesh/shared';
 import { V1AuthorizationService } from '../auth/v1-authorization';
+import { V1AuthorizationPrismaRepository } from '../auth/v1-authorization.prisma-repository';
+import { Prisma } from '../../../node_modules/.prisma/workmesh-v1-client';
 import { PrismaService } from '../prisma/prisma.service';
 import { V1ReviewService } from '../reviews/v1-review.service';
 import { V1ChangeService } from '../tasks/v1-change.service';
 import { V1ReadyService } from '../tasks/v1-ready.service';
 import { attachDependencyImpact } from './v1-workbench-dependency-impact';
 import { workbenchPageCoverage, workbenchReviewAttention } from './v1-workbench-attention';
+import { readWorkbenchFollowups } from './v1-workbench-followups';
+import { readProjectBlockers } from './v1-project-blockers';
 
 type ProjectRow = { id: string; key: string; name: string };
 
@@ -108,6 +115,7 @@ type ProjectResult = {
   reviews: WorkbenchReviewItem[];
   changes: WorkbenchChangeItem[];
   readyTasks: WorkbenchReadyTaskItem[];
+  followups: WorkbenchTaskFollowup[];
   coverage: WorkbenchStreamCoverage[];
 };
 
@@ -147,6 +155,30 @@ export class V1WorkbenchService {
     private readonly ready: V1ReadyService,
   ) {}
 
+  async projectBlockers(principal: Principal, projectId: string, cursor?: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const context = await this.authorization.resolveProjectContext(
+          principal,
+          projectId,
+          'read',
+          V1AuthorizationPrismaRepository.forTransaction(tx),
+        );
+        if (principal.kind !== 'HUMAN' || !['OWNER', 'ADMIN'].includes(context.membership.role))
+          throw new WorkmeshError(
+            V1_ERROR_CODES.FORBIDDEN,
+            'PROJECT_BLOCKERS_NOT_READABLE',
+            undefined,
+            403,
+          );
+        if (context.project.archivedAt)
+          return { projectId, items: [], checkedAt: new Date().toISOString(), nextCursor: null };
+        return readProjectBlockers(tx, projectId, cursor);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+  }
+
   async get(principal: Principal, projectId: string | null) {
     const projects = await this.prisma.project.findMany({
       where: {
@@ -174,6 +206,7 @@ export class V1WorkbenchService {
     const reviews = results.flatMap((result) => result.reviews);
     const changes = results.flatMap((result) => result.changes);
     const readyTasks = results.flatMap((result) => result.readyTasks);
+    const followups = results.flatMap((result) => result.followups);
     const overdue = await this.loadOverdueApprovals(projects, warnings);
     const overdueApprovals = overdue.items;
     const coverage: WorkbenchCoverage = {
@@ -193,6 +226,7 @@ export class V1WorkbenchService {
       reviews,
       changes,
       readyTasks,
+      followups,
       overdueApprovals,
       coverage,
       warnings,
@@ -226,6 +260,7 @@ export class V1WorkbenchService {
       rows = await this.prisma.approvalSlot.findMany({
         where: {
           projectId: { in: projects.map((project) => project.id) },
+          reviewRequest: { status: 'OPEN' },
           dueAt: { lte: now },
           decisions: { none: {} },
         },
@@ -332,6 +367,22 @@ export class V1WorkbenchService {
     const reviews = reviewResult.status === 'fulfilled' ? reviewResult.value : [];
     const changes = changeResult.status === 'fulfilled' ? changeResult.value : [];
     const readyTasks = readyResult.status === 'fulfilled' ? readyResult.value : [];
+    const [followupPage] = await Promise.allSettled([
+      principal.kind === 'HUMAN' && context.status === 'fulfilled'
+        ? readWorkbenchFollowups(this.prisma, {
+            userId: principal.userId,
+            projectId: project.id,
+            projectName: project.name,
+            claimableIds: readyTasks
+              .filter((item) => item.claimEligibility?.canClaim)
+              .map((item) => item.taskId),
+            activeRoleIds,
+          })
+        : Promise.resolve({ items: [], hasMore: false }),
+    ]);
+    const followups = followupPage.status === 'fulfilled' ? followupPage.value.items : [];
+    if (followupPage.status === 'rejected')
+      warnings.push(`${project.key}：任务跟进状态加载失败（${errorText(followupPage.reason)}）`);
     const checkedAt = new Date().toISOString();
     for (const [index, label] of ['评审', '变更', '前置任务'].entries()) {
       const outcome = enriched[index];
@@ -342,6 +393,7 @@ export class V1WorkbenchService {
       reviews,
       changes,
       readyTasks,
+      followups,
       coverage: [
         workbenchPageCoverage({
           stream: 'REVIEWS',
@@ -370,6 +422,15 @@ export class V1WorkbenchService {
           checkedAt,
           page: readyPage,
           ...(readyResult.status === 'rejected' ? { enrichmentError: readyResult.reason } : {}),
+        }),
+        workbenchPageCoverage({
+          stream: 'TASK_FOLLOWUPS',
+          projectIds: [project.id],
+          projectKey: project.key,
+          loadedCount: followups.length,
+          checkedAt,
+          page: followupPage,
+          permissionsUnavailable: context.status === 'rejected',
         }),
       ],
     };
@@ -535,6 +596,8 @@ export class V1WorkbenchService {
       const slots = item.slots.map((slot) => {
         const decided = decidedSlotIds.has(slot.id);
         const viewerCanDecide =
+          principal.kind === 'HUMAN' &&
+          item.status === 'OPEN' &&
           !decided &&
           (slot.requiredUserId === principal.userId ||
             (slot.requiredRoleId ? activeRoleIds.includes(slot.requiredRoleId) : false));

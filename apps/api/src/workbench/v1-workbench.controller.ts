@@ -1,4 +1,4 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
 import { IsOptional, IsUUID } from 'class-validator';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import { V1AuthGuard, type V1Request } from '../auth/v1-auth.guard';
@@ -6,6 +6,10 @@ import { V1WorkbenchService } from './v1-workbench.service';
 
 class WorkbenchQueryDto {
   @IsOptional() @IsUUID() projectId?: string;
+}
+
+class ProjectBlockersQueryDto {
+  @IsOptional() @IsUUID() cursor?: string;
 }
 
 function principalOf(request: V1Request) {
@@ -23,5 +27,14 @@ export class V1WorkbenchController {
   @Get()
   get(@Req() request: V1Request, @Query() query: WorkbenchQueryDto) {
     return this.workbench.get(principalOf(request), query.projectId ?? null);
+  }
+
+  @Get('projects/:projectId/blockers')
+  projectBlockers(
+    @Req() request: V1Request,
+    @Param('projectId', ParseUUIDPipe) projectId: string,
+    @Query() query: ProjectBlockersQueryDto,
+  ) {
+    return this.workbench.projectBlockers(principalOf(request), projectId, query.cursor);
   }
 }

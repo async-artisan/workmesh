@@ -57,7 +57,7 @@ pnpm --filter @workmesh/shared build
 pnpm --filter @workmesh/api exec prisma generate --schema prisma/schema.prisma
 ```
 
-配置 `WORKMESH_V1_DATABASE_URL` 指向显式选择的 PostgreSQL（本地开发的其余配置项见 `.env.example`，需要 `WORKMESH_COOKIE_MODE=LOCAL_INSECURE` 才能用 loopback HTTP）。确认目标与回滚方式后按顺序应用迁移（当前 `0001_init`–`0021_review_discussions`，共 21 项；最后一项增加逐项评审问题记录）：
+配置 `WORKMESH_V1_DATABASE_URL` 指向显式选择的 PostgreSQL（本地开发的其余配置项见 `.env.example`，需要 `WORKMESH_COOKIE_MODE=LOCAL_INSECURE` 才能用 loopback HTTP）。确认目标与回滚方式后按顺序应用迁移（当前 `0001_init`–`0023_task_clarifications`，共 23 项）：
 
 ```bash
 pnpm --filter @workmesh/api exec prisma migrate deploy --schema prisma/schema.prisma

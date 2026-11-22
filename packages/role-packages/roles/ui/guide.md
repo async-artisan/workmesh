@@ -33,6 +33,10 @@ workmesh review show --review <reviewRequestId>
 
 `deliver` 返回 `reviewRequestId`、Web 地址和 `operationId`，不用再次创建同一轮评审。输出丢失时，用 `workmesh receipt show --operation <原交付operationId> --json` 读取 `data.resultRefs.reviewRequestId`；收据仍为 PENDING 或结果未知时，先用原操作编号执行 `workmesh receipt reconcile --operation <原交付operationId>`。正式决定仍由 HUMAN 在 Web 完成。
 
+## 要求原型的任务
+
+流程步骤设有 `prototypeRequired` 时，交付一份独立 UTF-8 HTML 演示（不含真实业务数据、远程依赖或凭据）。用 `workmesh prototype build --snapshot <snapshotId> --file prototype.html --bundle prototype.json --json` 打包，取 `data.manifest` 作为 `deliver` 的清单。可运行 `workmesh prototype verify --snapshot <snapshotId> --bundle prototype.json` 复核结构、字节和 PRD 绑定；这是静态检查，不代表交互验证通过。产品与 QA 分别在 Web 审阅后决定。要求修改时以新认领和快照重新出包，不复用旧包或旧批准。
+
 ## deliver manifest 要点
 
 ```json

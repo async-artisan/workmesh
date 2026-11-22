@@ -7,6 +7,12 @@ import { RequirementTrustChain } from './RequirementTrustChain';
 const chain: Chain = {
   scope: 'FORMAL_FACT_CHAIN',
   checkedAt: '2026-11-10T01:00:00Z',
+  subject: {
+    requirementId: 'requirement',
+    requirementGeneration: 4,
+    currentUnderstandingRevisionId: 'understanding-revision',
+    currentPrdRevisionId: 'prd-revision',
+  },
   requirementGeneration: 4,
   status: 'GAPS',
   visibility: 'FULL',
@@ -137,6 +143,46 @@ describe('requirement trust chain', () => {
     expect(within(timeline).queryByText(/Agent 提交/)).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('信任链关联状态'), { target: { value: 'CURRENT' } });
     expect(screen.getByText('当前筛选下没有已登记事实。')).toBeInTheDocument();
+  });
+  it('opens the exact historical delivery review and shows its registered binding', () => {
+    render(
+      <MemoryRouter>
+        <RequirementTrustChain
+          chain={{
+            ...chain,
+            timeline: [
+              {
+                ...chain.timeline[0],
+                applicability: 'HISTORICAL',
+                artifactSetId: 'set-historical',
+                reviewId: 'review-historical',
+                delivery: {
+                  snapshotId: 'snapshot-historical',
+                  workflowDefinitionRevisionId: 'workflow-historical',
+                  manifestDigest: 'd'.repeat(64),
+                },
+              },
+            ],
+          }}
+          mode="timeline"
+          onTask={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const timeline = within(screen.getByRole('list', { name: '正式事实时间线' }));
+    expect(timeline.getByText(/历史事实 · Agent 提交/)).toBeInTheDocument();
+    expect(timeline.getByRole('link', { name: '查看评审与证据' })).toHaveAttribute(
+      'href',
+      '/reviews/review-historical',
+    );
+    fireEvent.click(timeline.getByText('查看交付绑定'));
+    for (const value of [
+      'set-historical',
+      'snapshot-historical',
+      'workflow-historical',
+      'd'.repeat(64),
+    ])
+      expect(timeline.getByText(value)).toBeVisible();
   });
   it('does not infer a complete chain from an old response or partial visibility', () => {
     const view = render(<RequirementTrustChain onTask={vi.fn()} />);

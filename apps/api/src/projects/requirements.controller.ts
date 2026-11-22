@@ -1,8 +1,20 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 import { V1_ERROR_CODES, WorkmeshError } from '@workmesh/shared';
 import { V1AuthGuard, type V1Request } from '../auth/v1-auth.guard';
+import { requireIdempotencyKey } from '../common/v1-idempotency';
 import { CreateRequirementDto, UpdateRequirementDto } from './dto';
 import { RequirementsService } from './requirements.service';
 
@@ -65,7 +77,19 @@ export class RequirementsController {
     @Req() request: V1Request,
     @Param('projectId') projectId: string,
     @Body() dto: CreateRequirementDto,
+    @Headers('idempotency-key') key?: string,
   ) {
-    return this.requirements.create(principalOf(request), projectId, dto);
+    return this.requirements.create(
+      principalOf(request),
+      projectId,
+      dto,
+      key === undefined
+        ? undefined
+        : {
+            key: requireIdempotencyKey(key),
+            method: request.method,
+            route: request.originalUrl ?? request.url,
+          },
+    );
   }
 }

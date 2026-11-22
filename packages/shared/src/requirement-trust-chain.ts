@@ -30,6 +30,14 @@ export type RequirementTrustGap = {
   baselineKind?: 'UNDERSTANDING' | 'PRD';
 };
 
+/** Root identity and readable, consistent published baselines at the time of the query. */
+export type RequirementTrustSubject = {
+  requirementId: string;
+  requirementGeneration: number;
+  currentUnderstandingRevisionId: string | null;
+  currentPrdRevisionId: string | null;
+};
+
 export type RequirementTrustEvent = {
   id: string;
   kind:
@@ -54,11 +62,19 @@ export type RequirementTrustEvent = {
   documentId?: string;
   revisionId?: string;
   decision?: string;
+  /** Recorded artifact-set identity; it does not attest that its inputs are still valid. */
+  delivery?: {
+    snapshotId: string;
+    workflowDefinitionRevisionId: string;
+    manifestDigest: string;
+  };
 };
 
 export interface RequirementTrustChain {
   scope: 'FORMAL_FACT_CHAIN';
   checkedAt: string;
+  /** Older v1 servers may omit the root subject. */
+  subject?: RequirementTrustSubject;
   requirementGeneration: number;
   status: 'LINKED' | 'GAPS' | 'UNAVAILABLE';
   visibility: 'FULL' | 'PARTIAL';

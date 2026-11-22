@@ -85,6 +85,7 @@ describe('ReviewDiscussions（逐条评审问题）', () => {
       reviewId: 'current-review',
       status: 'LOADING',
       unresolvedCount: null,
+      refreshKey: 0,
     });
     await waitFor(() =>
       expect(summary).toHaveBeenLastCalledWith({
@@ -92,6 +93,7 @@ describe('ReviewDiscussions（逐条评审问题）', () => {
         reviewId: 'current-review',
         status: 'ERROR',
         unresolvedCount: null,
+        refreshKey: 1,
       }),
     );
     fireEvent.click(screen.getByRole('button', { name: '刷新问题' }));
@@ -101,6 +103,7 @@ describe('ReviewDiscussions（逐条评审问题）', () => {
         reviewId: 'current-review',
         status: 'READY',
         unresolvedCount: 7,
+        refreshKey: 2,
       }),
     );
     fireEvent.click(screen.getByRole('button', { name: '刷新问题' }));
@@ -110,6 +113,7 @@ describe('ReviewDiscussions（逐条评审问题）', () => {
         reviewId: 'current-review',
         status: 'STALE',
         unresolvedCount: 7,
+        refreshKey: 3,
       }),
     );
     expect(screen.getByRole('article', { name: '评审问题：补充失败场景' })).toBeInTheDocument();

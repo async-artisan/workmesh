@@ -79,3 +79,85 @@ export function codeEvidenceReviewReasons(
   if (ambiguous.has(row.reviewerExternalId)) reasons.push('REVIEW_ORDER_AMBIGUOUS');
   return reasons;
 }
+
+type LatestReviewerReview<T extends ProvenanceReview> = {
+  effectiveAt: number;
+  winner: T;
+  firstCandidate: T;
+  ambiguous: boolean;
+  hasActiveChangesRequested: boolean;
+};
+
+function sameReviewVersion(left: ProvenanceReview, right: ProvenanceReview): boolean {
+  return (
+    left.state === right.state &&
+    left.commitSha === right.commitSha &&
+    left.headSha === right.headSha &&
+    left.reviewerKind === right.reviewerKind
+  );
+}
+
+function isLaterReview(left: ProvenanceReview, right: ProvenanceReview): boolean {
+  return (
+    left.createdAt.getTime() > right.createdAt.getTime() ||
+    (left.createdAt.getTime() === right.createdAt.getTime() && left.id.localeCompare(right.id) > 0)
+  );
+}
+
+/** Stream review history once while retaining only the latest same-time candidates per reviewer. */
+export async function findApprovedCodeEvidenceForHead<T extends ProvenanceReview>(
+  reviews: AsyncIterable<T>,
+  expected: { repositoryId: string; changeRequestId: string; headSha: string },
+): Promise<T | null> {
+  const latestByReviewer = new Map<string, LatestReviewerReview<T>>();
+  for await (const review of reviews) {
+    if (
+      review.repositoryId !== expected.repositoryId ||
+      review.changeRequestId !== expected.changeRequestId
+    )
+      continue;
+    const effectiveAt = (review.submittedAt ?? review.createdAt).getTime();
+    const current = latestByReviewer.get(review.reviewerExternalId);
+    const hasActiveChangesRequested =
+      review.reviewerKind === 'USER' &&
+      review.authorExternalId !== review.reviewerExternalId &&
+      review.state === 'CHANGES_REQUESTED';
+    if (!current || effectiveAt > current.effectiveAt) {
+      latestByReviewer.set(review.reviewerExternalId, {
+        effectiveAt,
+        winner: review,
+        firstCandidate: review,
+        ambiguous: false,
+        hasActiveChangesRequested,
+      });
+      continue;
+    }
+    if (effectiveAt !== current.effectiveAt) continue;
+    current.ambiguous ||= !sameReviewVersion(review, current.firstCandidate);
+    current.hasActiveChangesRequested ||= hasActiveChangesRequested;
+    if (isLaterReview(review, current.winner)) current.winner = review;
+  }
+
+  for (const latest of latestByReviewer.values()) if (latest.hasActiveChangesRequested) return null;
+
+  let approved: T | null = null;
+  for (const latest of latestByReviewer.values()) {
+    const review = latest.winner;
+    if (
+      latest.ambiguous ||
+      !review.receipt?.signatureValid ||
+      review.receipt.status !== 'PROCESSED' ||
+      review.state !== 'APPROVED' ||
+      review.reviewerKind !== 'USER' ||
+      !review.authorExternalId ||
+      !review.reviewerExternalId ||
+      review.authorExternalId === review.reviewerExternalId ||
+      review.repositoryId !== expected.repositoryId ||
+      review.commitSha !== expected.headSha ||
+      review.headSha !== expected.headSha
+    )
+      continue;
+    if (!approved || isLaterReview(review, approved)) approved = review;
+  }
+  return approved;
+}

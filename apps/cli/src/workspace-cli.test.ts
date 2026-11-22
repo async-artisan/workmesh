@@ -127,7 +127,7 @@ afterEach(() => {
 });
 
 describe('workspace 命令面', () => {
-  it('暴露 init/recover/discover/bind/status/migrate，参数面包含 --json 与 --root', () => {
+  it('暴露工作区命令并保留各自的目录参数', () => {
     const program = buildProgram();
     const workspace = program.commands.find((command) => command.name() === 'workspace');
     expect(workspace?.commands.map((command) => command.name())).toEqual([
@@ -137,11 +137,12 @@ describe('workspace 命令面', () => {
       'bind',
       'status',
       'migrate',
+      'onboard',
     ]);
     for (const leaf of workspace?.commands ?? []) {
       const flags = leaf.options.map((option) => option.flags).join(' ');
       expect(flags).toContain('--json');
-      expect(flags).toContain('--root');
+      expect(flags).toContain(leaf.name() === 'onboard' ? '--dir' : '--root');
     }
     const migrate = workspace?.commands.find((command) => command.name() === 'migrate');
     const migrateFlags = migrate?.options.map((option) => option.flags).join(' ') ?? '';

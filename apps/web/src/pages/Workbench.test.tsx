@@ -294,6 +294,34 @@ describe('工作台原因与查询覆盖', () => {
     expect(screen.getByText(/零条记录不能证明/)).toBeInTheDocument();
   });
 
+  it('links a review to its project-scoped requirement timeline without changing the decision action', async () => {
+    setup({
+      workbench: () => ({
+        status: 200,
+        body: envelope({
+          ...snapshot,
+          reviews: [
+            snapshot.reviews[0],
+            { ...snapshot.reviews[0], reviewId: 'unlinked', requirement: null },
+          ],
+        }),
+      }),
+    });
+    render(
+      <MemoryRouter>
+        <CurrentUrl />
+        <Workbench />
+      </MemoryRouter>,
+    );
+    for (const details of await screen.findAllByText('证据与版本')) fireEvent.click(details);
+
+    expect(screen.getAllByRole('button', { name: '打开决定' })).toHaveLength(2);
+    fireEvent.click(screen.getByRole('link', { name: '查看需求信任链' }));
+    expect(screen.getByLabelText('地址')).toHaveTextContent(
+      '/requirements/DEMO-REQ-1?tab=trace&projectId=p1',
+    );
+  });
+
   it('filters reported failures on loaded reviews, clears batch selection, and retains formal action eligibility', async () => {
     const attention: WorkbenchReviewAttention = {
       reviewId: 'review-1',
@@ -377,7 +405,7 @@ describe('工作台优先行动与范围隔离', () => {
     expect(screen.getByRole('button', { name: '复制领取命令' })).toBeEnabled();
     expect(screen.getByText(/必需输入会在获取上下文时检查/)).toBeInTheDocument();
   });
-  it('同角色同事的任务只供查看，不能复制领取命令', async () => {
+  it('同角色同事的任务不进入我的待办，在团队就绪里只供查看', async () => {
     setup({
       workbench: () => ({
         status: 200,
@@ -394,6 +422,10 @@ describe('工作台优先行动与范围隔离', () => {
       }),
     });
     renderWorkbench();
+    await screen.findByText(/登录页改版/);
+    expect(screen.queryByText(/当前负责人：teammate@example.test/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '打开本人可领取' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('tab', { name: /^团队就绪/ }));
     expect(await screen.findByText(/当前负责人：teammate@example.test/)).toHaveTextContent(
       '本人不可领取',
     );
@@ -410,6 +442,7 @@ describe('工作台优先行动与范围隔离', () => {
       }),
     });
     renderWorkbench();
+    fireEvent.click(await screen.findByRole('tab', { name: /^团队就绪/ }));
     await screen.findByText(/领取资格尚未确认，请刷新后查看/);
     expect(screen.getByRole('button', { name: '复制领取命令' })).toBeDisabled();
   });
@@ -442,12 +475,12 @@ describe('工作台优先行动与范围隔离', () => {
     const actions = screen.getByRole('region', { name: '优先行动' });
     expect(within(actions).getByText('待审批 · 0')).toBeInTheDocument();
     expect(within(actions).getByRole('button', { name: '打开待审批' })).toBeDisabled();
-    expect(within(actions).getByText('前置任务已完成 · 1')).toBeInTheDocument();
+    expect(within(actions).getByText('本人可领取 · 1')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '刷新' }));
     expect(
       await within(actions).findByText('行动项可能已过期，请刷新后确认。'),
     ).toBeInTheDocument();
-    expect(within(actions).getByText('前置任务已完成 · 1')).toBeInTheDocument();
+    expect(within(actions).getByText('本人可领取 · 1')).toBeInTheDocument();
   });
   it('切换范围同步URL，旧慢响应不能覆盖新项目，清除旧搜索和选中项', async () => {
     let resolveOld!: (reply: { status: number; body: unknown }) => void;
@@ -544,22 +577,34 @@ describe('Workbench（跨项目待办聚合）', () => {
     expect(screen.queryByText(/SYS\.STATE/)).not.toBeInTheDocument();
   });
 
-  it('逾期审批置顶展示，按到期时间排序并带评审入口', async () => {
+  it('只把本人可决定的逾期审批放入优先入口', async () => {
     const overdueSnapshot = {
       ...snapshot,
       counts: { ...snapshot.counts, overdueApprovals: 1 },
       overdueApprovals: [
         {
-          slotId: 'slot-late',
+          slotId: 'slot-1',
           slotKey: 'task-acceptance',
           kind: 'TASK_ACCEPTANCE',
-          reviewId: 'review-9',
+          reviewId: 'review-1',
           projectId: 'p1',
           projectKey: 'DEMO',
           projectName: 'Demo',
           dueAt: '2026-11-01T00:00:00.000Z',
           escalated: false,
           overdueSeconds: 7200,
+        },
+        {
+          slotId: 'teammate-slot',
+          slotKey: 'other',
+          kind: 'TASK_ACCEPTANCE',
+          reviewId: 'review-other',
+          projectId: 'p1',
+          projectKey: 'DEMO',
+          projectName: 'Demo',
+          dueAt: '2026-10-31T00:00:00.000Z',
+          escalated: false,
+          overdueSeconds: 93600,
         },
       ],
     };

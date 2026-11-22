@@ -1,6 +1,11 @@
 import { apiRequest } from './client';
 import type {
+  ClarificationAnswer,
+  ClarificationMutationResult,
+  ClarificationPage,
+  ClarificationResponsePage,
   CodeEvidenceDiagnostics,
+  PrototypeArchive,
   TaskClaimEligibility,
   WorkflowCompiledRules,
   VerificationApplicability,
@@ -944,9 +949,10 @@ export const requirementApi = {
       body: data,
     }),
   /** key 同时接受需求 UUID 与人类编号（YFF-REQ-12）。 */
-  detail: (projectId: string, key: string) =>
+  detail: (projectId: string, key: string, signal?: AbortSignal) =>
     apiRequest<RequirementDetail>(
       `${projectPath(projectId)}/requirements/${encodeURIComponent(key)}`,
+      { signal },
     ),
   update: (
     projectId: string,
@@ -1284,6 +1290,35 @@ export const taskApi = {
   inputs: (taskId: string) => apiRequest<TaskInputStatus>(`/tasks/${enc(taskId)}/input-status`),
 };
 
+export const clarificationApi = {
+  list: (taskId: string, cursor?: string, signal?: AbortSignal, focus?: string) =>
+    apiRequest<ClarificationPage>(
+      `/tasks/${enc(taskId)}/clarifications${focus ? `?focus=${enc(focus)}` : cursor ? `?cursor=${enc(cursor)}` : ''}`,
+      { signal },
+    ),
+  responses: (
+    taskId: string,
+    clarificationId: string,
+    beforeVersion?: number,
+    signal?: AbortSignal,
+  ) =>
+    apiRequest<ClarificationResponsePage>(
+      `/tasks/${enc(taskId)}/clarifications/${enc(clarificationId)}/responses${beforeVersion === undefined ? '' : `?beforeVersion=${beforeVersion}`}`,
+      { signal },
+    ),
+  answer: (
+    taskId: string,
+    clarificationId: string,
+    body: ClarificationAnswer,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ) =>
+    apiRequest<ClarificationMutationResult>(
+      `/tasks/${enc(taskId)}/clarifications/${enc(clarificationId)}/responses`,
+      { method: 'POST', body, idempotencyKey, signal },
+    ),
+};
+
 export type TaskInputStatus = import('@workmesh/shared').TaskInputStatusView;
 
 export interface ArtifactView {
@@ -1345,6 +1380,7 @@ export interface ArtifactSetView {
   candidateRevisionIds: string[];
   artifacts: ArtifactView[];
   codeReview?: ArtifactSetCodeReviewView;
+  prototype?: PrototypeArchive | null;
   createdAt: string;
 }
 
@@ -1505,6 +1541,7 @@ export interface WorkbenchSnapshot {
   reviews: WorkbenchReviewItem[];
   changes: WorkbenchChangeItem[];
   readyTasks: WorkbenchReadyTaskItem[];
+  followups?: import('@workmesh/shared').WorkbenchTaskFollowup[];
   /** 旧服务端响应可能没有该字段；前端按空数组处理。 */
   overdueApprovals?: WorkbenchOverdueApprovalItem[];
   warnings: string[];
@@ -1543,6 +1580,11 @@ export const workbenchApi = {
     apiRequest<WorkbenchSnapshot>(`/workbench${projectId ? `?projectId=${enc(projectId)}` : ''}`, {
       signal,
     }),
+  projectBlockers: (projectId: string, cursor?: string, signal?: AbortSignal) =>
+    apiRequest<import('@workmesh/shared').ProjectBlockerPage>(
+      `/workbench/projects/${enc(projectId)}/blockers${cursor ? `?cursor=${enc(cursor)}` : ''}`,
+      { signal },
+    ),
 };
 
 export const aclApi = {

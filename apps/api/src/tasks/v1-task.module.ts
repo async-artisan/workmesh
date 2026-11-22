@@ -26,10 +26,13 @@ import { V1ReadyService } from './v1-ready.service';
 import { V1ReadyController } from './v1-ready.controller';
 import { V1FlowMetricsController } from './v1-flow-metrics.controller';
 import { V1FlowMetricsService } from './v1-flow-metrics.service';
+import { V1ClarificationController } from './v1-clarification.controller';
+import { V1ClarificationService } from './v1-clarification.service';
 
 @Module({
   controllers: [
     V1TaskController,
+    V1ClarificationController,
     V1ArtifactSetController,
     V1ChangeRecipientController,
     V1BoardController,
@@ -46,6 +49,7 @@ import { V1FlowMetricsService } from './v1-flow-metrics.service';
     { provide: V1_BOARD_REPOSITORY, useClass: V1BoardPrismaRepository },
     { provide: V1_READY_REPOSITORY, useClass: V1ReadyPrismaRepository },
     V1TaskService,
+    V1ClarificationService,
     V1ReadyService,
     V1ArtifactService,
     V1ChangeService,

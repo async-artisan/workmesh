@@ -4,7 +4,13 @@ import { ACTION_LABELS, labelFor } from '../lib/labels';
 import { formatDateTime } from '../lib/datetime';
 
 export interface NotificationPanelProps {
-  todoCounts: { signOffs: number; approvals: number; changes: number; readyTasks: number };
+  todoCounts: {
+    signOffs: number;
+    approvals: number;
+    changes: number;
+    readyTasks: number;
+    followups: number;
+  };
   todoLoading: boolean;
   todoError: string;
   recentActivity: ActivityItem[];
@@ -54,6 +60,10 @@ export function NotificationPanel(props: NotificationPanelProps) {
         <button onClick={() => props.onNavigate('/?type=ready')}>
           <span>我可领取</span>
           <strong>{props.todoCounts.readyTasks}</strong>
+        </button>
+        <button onClick={() => props.onNavigate('/?type=followups')}>
+          <span>澄清与返修</span>
+          <strong>{props.todoCounts.followups}</strong>
         </button>
       </div>
       <button

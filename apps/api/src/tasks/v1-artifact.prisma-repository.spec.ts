@@ -336,6 +336,15 @@ describe('V1ArtifactPrismaRepository storage and evidence boundaries', () => {
 });
 
 describe('V1ArtifactPrismaRepository delivery guards', () => {
+  it('cannot submit a new delivery while a clarification blocks the current claim', async () => {
+    const { task, tx, input, transaction } = deliveryFixture();
+    task.workStatus = 'BLOCKED';
+    await expect(repository({ $transaction: transaction }).deliver(input)).rejects.toMatchObject({
+      message: 'TASK_WORK_NOT_ACTIVE',
+      status: 409,
+    });
+    expect(tx.artifactSet.create).not.toHaveBeenCalled();
+  });
   function expectNoDeliveryWrites(tx: ReturnType<typeof deliveryFixture>['tx']) {
     expect(tx.principalStamp.create).not.toHaveBeenCalled();
     expect(tx.artifactSet.create).not.toHaveBeenCalled();
@@ -457,6 +466,7 @@ describe('V1ArtifactPrismaRepository delivery guards', () => {
       version: f.input.expectedVersion,
       generation: f.task.generation,
       currentClaimId: f.claim.id,
+      workStatus: 'ACTIVE',
     });
     expect(f.tx.auditEvent.create).not.toHaveBeenCalled();
     expect(f.tx.idempotentOperation.create).not.toHaveBeenCalled();

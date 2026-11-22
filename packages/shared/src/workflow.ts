@@ -8,19 +8,27 @@ export type WorkflowIssue = { path: string; code: string; message: string };
 export type WorkflowStepDisplayName = string;
 export const WORKFLOW_STEP_DISPLAY_NAME_MAX_LENGTH = 120;
 
-/** Resolve a configured label only. Legacy UI labels and the step key remain caller fallbacks. */
-export function workflowStepDisplayNameOf(definition: unknown, stepKey: string): string | null {
+function workflowStepOf(definition: unknown, stepKey: string) {
   if (!definition || typeof definition !== 'object' || Array.isArray(definition)) return null;
   const steps = (definition as { steps?: unknown }).steps;
   if (!Array.isArray(steps)) return null;
-  const step = steps.find(
+  return steps.find(
     (candidate) =>
       candidate &&
       typeof candidate === 'object' &&
       !Array.isArray(candidate) &&
       (candidate as { key?: unknown }).key === stepKey,
-  ) as { displayName?: unknown } | undefined;
+  ) as { displayName?: unknown; prototypeRequired?: unknown } | undefined;
+}
+
+/** Resolve a configured label only. Legacy UI labels and the step key remain caller fallbacks. */
+export function workflowStepDisplayNameOf(definition: unknown, stepKey: string): string | null {
+  const step = workflowStepOf(definition, stepKey);
   return typeof step?.displayName === 'string' ? step.displayName : null;
+}
+
+export function workflowRequiresPrototype(definition: unknown, stepKey: string): boolean {
+  return workflowStepOf(definition, stepKey)?.prototypeRequired === true;
 }
 
 export function validateWorkflowDefinition(value: unknown): {
@@ -187,7 +195,12 @@ export type WorkflowInputSource = {
   stepKey: string;
   inputKey: string;
   required: boolean;
-  source: 'TASK_SNAPSHOT' | 'UPSTREAM_ARTIFACT' | 'PUBLISHED_KNOWLEDGE' | 'EXTERNAL_INPUT';
+  source:
+    | 'TASK_SNAPSHOT'
+    | 'UPSTREAM_ARTIFACT'
+    | 'PUBLISHED_KNOWLEDGE'
+    | 'PUBLISHED_PRD'
+    | 'EXTERNAL_INPUT';
   reference: string;
   fromStepKey?: string;
   reason?: string;
@@ -423,7 +436,9 @@ export async function compileWorkflowDefinition(
         }
         const source = binding.source;
         if (
-          !['UPSTREAM_ARTIFACT', 'PUBLISHED_KNOWLEDGE', 'EXTERNAL_INPUT'].includes(String(source))
+          !['UPSTREAM_ARTIFACT', 'PUBLISHED_KNOWLEDGE', 'PUBLISHED_PRD', 'EXTERNAL_INPUT'].includes(
+            String(source),
+          )
         ) {
           issues.push({
             path: `/steps/${index}/inputBindings`,
@@ -440,7 +455,23 @@ export async function compileWorkflowDefinition(
           });
           continue;
         }
-        if (source === 'UPSTREAM_ARTIFACT') {
+        if (source === 'PUBLISHED_PRD') {
+          if (packageInput.kind !== 'PRD' || step.baselinePolicy !== 'PUBLISHED_PRD') {
+            issues.push({
+              path: `/steps/${index}/inputBindings`,
+              code: 'WORKFLOW_INPUT_BINDING_INVALID',
+              message: 'PUBLISHED_PRD must bind a PRD input on a PUBLISHED_PRD step',
+            });
+            continue;
+          }
+          inputSources.push({
+            stepKey: key,
+            inputKey: packageInput.key,
+            required: packageInput.required,
+            source,
+            reference: 'prd',
+          });
+        } else if (source === 'UPSTREAM_ARTIFACT') {
           const fromStepKey = binding.fromStepKey;
           const producer = typeof fromStepKey === 'string' ? byKey.get(fromStepKey) : undefined;
           const producerKinds = Array.isArray(producer?.outputKinds)
@@ -526,6 +557,34 @@ export async function compileWorkflowDefinition(
       systemGates.push({ stepKey: key, kind: 'CODE_REVIEW_EVIDENCE', required: true });
 
     const gates = Array.isArray(step.gates) ? (step.gates as Array<Record<string, unknown>>) : [];
+    if (step.prototypeRequired !== undefined && typeof step.prototypeRequired !== 'boolean')
+      issues.push({
+        path: `/steps/${index}/prototypeRequired`,
+        code: 'WORKFLOW_PROTOTYPE_CONTRACT_INVALID',
+        message: 'prototypeRequired must be boolean',
+      });
+    if (step.prototypeRequired === true) {
+      const keys = new Set(
+        gates.flatMap((gate) => (Array.isArray(gate?.reviewerSlots) ? gate.reviewerSlots : [])),
+      );
+      const reviewers = new Set(
+        slots
+          .filter((slot) => slot.kind === 'TASK_ACCEPTANCE' && keys.has(slot.key))
+          .map((slot) => slot.roleKey),
+      );
+      if (
+        kind === 'RELEASE' ||
+        step.baselinePolicy !== 'PUBLISHED_PRD' ||
+        !outputKinds.includes('DESIGN') ||
+        !reviewers.has('product') ||
+        !reviewers.has('qa')
+      )
+        issues.push({
+          path: `/steps/${index}/prototypeRequired`,
+          code: 'WORKFLOW_PROTOTYPE_CONTRACT_INVALID',
+          message: 'prototype requires DESIGN, PUBLISHED_PRD and product/qa task approval slots',
+        });
+    }
     for (const [gateIndex, gate] of gates.entries()) {
       if (gate.mode !== 'ALL')
         issues.push({

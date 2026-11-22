@@ -33,7 +33,7 @@ Web 接入向导可在构建环境中设置 `VITE_WORKMESH_PUBLIC_API_URL`，作
 1. `pnpm install --frozen-lockfile`。
 2. `pnpm --filter @workmesh/shared build`，然后 `pnpm --filter @workmesh/api exec prisma generate --schema prisma/schema.prisma`。
 3. 用 `bash scripts/db-check.sh` 确认 `WORKMESH_V1_DATABASE_URL` 指向预期库，用 `bash scripts/db-plan.sh` 审阅 SQL 计划。两个数据库检查脚本目前仍是 shell 入口；Windows 可在 Git Bash/WSL 中运行，或直接使用 `workmesh-box doctor` 检查本地服务。
-4. 数据库目标与回滚方式确认后，才执行 `pnpm --filter @workmesh/api exec prisma migrate deploy --schema prisma/schema.prisma`。仓库目前包含 `0001_init` 至 `0021_review_discussions` 共 21 项正式迁移，按顺序应用。历史 Windows 隔离库实测范围见 [2026-11-03 验收报告](testing/team-acceptance-2026-11-03.md)；2026-11-09 的评审问题迁移与使用者路径定向验证见[本次记录](testing/user-journey-validation-2026-11-09.md)，不能把历史制品的恢复证据扩大到新增迁移后的当前制品。
+4. 数据库目标与回滚方式确认后，才执行 `pnpm --filter @workmesh/api exec prisma migrate deploy --schema prisma/schema.prisma`。仓库目前包含 `0001_init` 至 `0023_task_clarifications` 共 23 项正式迁移，按顺序应用。当前迁移的隔离库验证见[交付状态](phase-status.md#2026-11-22-任务澄清与精确恢复)；历史制品的恢复证据不覆盖当前制品的升级、恢复或回滚。
 5. 开发与发布候选的完整本地检查使用 `pnpm verify`，配置见[完整本地验证](testing/local-verification.md)。该入口跨平台，必须显式选择隔离测试库，身份探针通过后才运行数据库写入测试；默认不应用迁移，首次迁移需明确传入 `pnpm verify -- --apply-migrations`。它还执行迁移漂移、格式、类型、单元、契约、构建、bundle 证据、Chromium 和覆盖率检查。`pnpm test:e2e`、`pnpm test:integration` 仍可用于定向排查，也会写入隔离测试数据。
 6. `pnpm build`；从 `apps/api/dist/main.js` 启动 API，`apps/web/dist` 由 TLS 反向代理托管，并由受信代理保留真实客户端 IP 策略。
 

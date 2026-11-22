@@ -3,6 +3,7 @@ import { isCodeEvidenceDiagnosticsAcceptable } from './v1-code-evidence-diagnost
 import {
   canonicalJson,
   principalScopeKey,
+  PROTOTYPE_MEDIA_TYPE,
   sha256Bytes,
   V1_ERROR_CODES,
   WorkmeshError,
@@ -127,15 +128,31 @@ export class V1ArtifactService {
         404,
       );
     await this.authorization.resolveProjectContext(principal, task.projectId, 'read');
-    const [evidence, diagnostics] = await Promise.all([
+    const hasPrototype = set.artifacts.some(
+      (artifact) => artifact.mediaType === PROTOTYPE_MEDIA_TYPE,
+    );
+    const [evidence, diagnostics, prototype] = await Promise.all([
       this.artifacts.findCodeReviewEvidence?.(task.projectId, set.id) ?? [],
       this.artifacts.findCodeReviewDiagnostics?.(task.projectId, set.id) ?? null,
+      hasPrototype
+        ? (this.artifacts.findPrototypeArchive?.(task.projectId, set.id) ?? null)
+        : undefined,
     ]);
     // A long diagnostic read must not publish evidence after access was revoked.
     await this.authorization.resolveProjectContext(principal, task.projectId, 'read');
     const required = needsCodeEvidence(set.artifacts);
+    let publicPrototype: V1ArtifactSetSnapshot['prototype'] = null;
+    if (
+      prototype &&
+      (await this.authorization.resolveKnowledgeAccess(principal, prototype.knowledgeBaseId))
+        .canRead
+    ) {
+      const { knowledgeBaseId: _knowledgeBaseId, ...archive } = prototype;
+      publicPrototype = archive;
+    }
     return {
       ...set,
+      ...(hasPrototype ? { prototype: publicPrototype } : {}),
       codeReview: {
         required,
         acceptable:
@@ -177,6 +194,16 @@ export class V1ArtifactService {
         { artifactSetId, artifactId },
         404,
       );
+    if (
+      artifact.mediaType === PROTOTYPE_MEDIA_TYPE &&
+      !(await this.canReadPrototype(principal, task.projectId, set.snapshotId))
+    )
+      throw new WorkmeshError(
+        V1_ERROR_CODES.RESOURCE_NOT_FOUND,
+        'PROTOTYPE_NOT_READABLE',
+        undefined,
+        404,
+      );
     if (artifact.storage !== 'HOSTED')
       throw new WorkmeshError(
         V1_ERROR_CODES.CONTENT_UNAVAILABLE,
@@ -211,7 +238,7 @@ export class V1ArtifactService {
     const textual =
       mediaType.startsWith('text/') ||
       mediaType === 'application/json' ||
-      mediaType.endsWith('+json') ||
+      (mediaType.endsWith('+json') && mediaType !== PROTOTYPE_MEDIA_TYPE) ||
       mediaType === 'application/xml' ||
       mediaType.endsWith('+xml');
     return {
@@ -223,6 +250,11 @@ export class V1ArtifactService {
       text: textual ? body.bytes.toString('utf8') : null,
       bodyBase64: body.bytes.toString('base64'),
     };
+  }
+
+  private async canReadPrototype(principal: Principal, projectId: string, snapshotId: string) {
+    const kb = await this.artifacts.findPrototypeKnowledgeBaseId?.(projectId, snapshotId);
+    return !!kb && (await this.authorization.resolveKnowledgeAccess(principal, kb)).canRead;
   }
 
   async deliver(

@@ -17,6 +17,7 @@ const principal = {
 
 function createHarness() {
   const prisma = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     project: { findMany: vi.fn() },
     reviewRequest: { findMany: vi.fn() },
     documentRevision: { findMany: vi.fn() },
@@ -81,7 +82,7 @@ describe('V1WorkbenchService', () => {
           maximum = Math.max(maximum, inFlight);
           pending.set(projectId, () => {
             inFlight--;
-            resolve({ activeRoleIds: [] });
+            resolve({ activeRoleIds: [], membership: { role: 'MEMBER' } });
           });
         }),
     );
@@ -134,7 +135,10 @@ describe('V1WorkbenchService', () => {
     const requireTaskRead = vi.fn().mockResolvedValue(undefined);
     Object.assign(authorization, { requireScope: requireTaskRead });
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     const tasks = ['old', 'new', 'legacy'].map((suffix) => ({
       id: `task-${suffix}`,
       stepKey: 'build',
@@ -227,6 +231,7 @@ describe('V1WorkbenchService', () => {
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
     authorization.resolveProjectContext.mockResolvedValue({
       activeRoleIds: ['role-product'],
+      membership: { role: 'MEMBER' },
     });
     reviews.listReviews.mockResolvedValue({
       items: [
@@ -385,7 +390,10 @@ describe('V1WorkbenchService', () => {
     const { service, prisma, authorization, reviews, changes, ready } = createHarness();
 
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     reviews.listReviews.mockRejectedValue(new Error('REVIEW_READ_FAILED'));
     changes.listRecipients.mockResolvedValue({ items: [], nextCursor: null });
     ready.ready.mockResolvedValue({ items: [], nextCursor: null, hasMore: false });
@@ -418,7 +426,10 @@ describe('V1WorkbenchService', () => {
   it('preserves per-domain page coverage without downloading later pages or full reports', async () => {
     const { service, prisma, authorization, reviews, changes, ready } = createHarness();
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     reviews.listReviews.mockResolvedValue({ items: [], nextCursor: 'review-next', hasMore: true });
     changes.listRecipients.mockResolvedValue({ items: [], nextCursor: 'change-next' });
     ready.ready.mockResolvedValue({ items: [], nextCursor: null, hasMore: false });
@@ -451,7 +462,10 @@ describe('V1WorkbenchService', () => {
   it('projects only submitted failed checks and does not change a visible reviewer slot eligibility', async () => {
     const { service, prisma, authorization, reviews, changes, ready } = createHarness();
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: ['role-qa'] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: ['role-qa'],
+    });
     reviews.listReviews.mockResolvedValue({
       items: [
         {
@@ -525,7 +539,10 @@ describe('V1WorkbenchService', () => {
   it('isolates enrichment failures while retaining independently read task data and page status', async () => {
     const { service, prisma, authorization, reviews, changes, ready } = createHarness();
     prisma.project.findMany.mockResolvedValue([{ id: 'p1', key: 'DEMO', name: 'Demo' }]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     reviews.listReviews.mockResolvedValue({
       items: [
         {
@@ -573,7 +590,10 @@ describe('V1WorkbenchService', () => {
           name: `P${index}`,
         })),
       );
-      authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+      authorization.resolveProjectContext.mockResolvedValue({
+        membership: { role: 'MEMBER' },
+        activeRoleIds: [],
+      });
       reviews.listReviews.mockImplementation(async (_principal, { projectId }) => ({
         items:
           projectId === 'p4'
@@ -638,7 +658,10 @@ describe('V1WorkbenchService', () => {
       { id: 'p1', key: 'DEMO', name: 'Demo' },
       { id: 'p2', key: 'OTHER', name: 'Other' },
     ]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     reviews.listReviews.mockResolvedValue({ items: [], nextCursor: null });
     changes.listRecipients.mockResolvedValue({ items: [], nextCursor: null });
     ready.ready.mockResolvedValue({ items: [], nextCursor: null });
@@ -690,7 +713,10 @@ describe('V1WorkbenchService', () => {
       { id: 'p1', key: 'DEMO', name: 'Demo' },
       { id: 'p2', key: 'OPS', name: 'Ops' },
     ]);
-    authorization.resolveProjectContext.mockResolvedValue({ activeRoleIds: [] });
+    authorization.resolveProjectContext.mockResolvedValue({
+      membership: { role: 'MEMBER' },
+      activeRoleIds: [],
+    });
     reviews.listReviews.mockResolvedValue({ items: [], nextCursor: null });
     changes.listRecipients.mockResolvedValue({ items: [], nextCursor: null });
     ready.ready.mockResolvedValue({ items: [], nextCursor: null, hasMore: false });

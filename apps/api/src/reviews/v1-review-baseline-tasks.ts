@@ -49,6 +49,7 @@ export async function reopenTasksForBaseline(
         "executionStatus" = 'OPEN',
         "workStatus" = CASE WHEN expected."workStatus" IN ('PAUSED', 'CANCELLED')
           THEN task."workStatus" ELSE 'ACTIVE' END,
+        "clarificationBlockId" = NULL,
         "currentClaimId" = NULL,
         "currentSnapshotId" = NULL,
         "currentArtifactSetId" = NULL

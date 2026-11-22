@@ -182,6 +182,103 @@ describe('RequirementDetail（需求详情读模型）', () => {
     expect(screen.queryByText('该需求还没有绑定 PRD 文档。')).not.toBeInTheDocument();
   });
 
+  it('切换需求时在新详情返回前不显示旧详情', async () => {
+    let resolveSecond!: (reply: StubReply) => void;
+    const second = new Promise<StubReply>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const secondDetail = detail({
+      requirement: { ...detail().requirement, id: 'req-2', code: 'DEMO-002', title: '支付页改版' },
+    });
+    mockFetch((url, init) => {
+      const path = pathOf(url);
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (path === '/api/v1/projects' && method === 'GET')
+        return { status: 200, body: envelope([project]) };
+      if (path === '/api/v1/projects/p1/requirements/DEMO-001')
+        return { status: 200, body: envelope(detail()) };
+      if (path === '/api/v1/projects/p1/requirements/DEMO-002') return second;
+      if (path === '/api/v1/projects/p1/document-summaries')
+        return { status: 200, body: envelope({ items: [], nextCursor: null, total: 0 }) };
+      return undefined;
+    });
+
+    renderDetail('/requirements/DEMO-001', <Link to="/requirements/DEMO-002">下一条需求</Link>);
+    expect(await screen.findByRole('heading', { name: '登录页改版' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: '下一条需求' }));
+
+    expect(screen.queryByText('登录页改版')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => resolveSecond({ status: 200, body: envelope(secondDetail) }));
+    expect(await screen.findByRole('heading', { name: '支付页改版' })).toBeInTheDocument();
+  });
+
+  it('并行读取多个流程实例并复用相同的流程定义修订', async () => {
+    let resolveInstanceOne!: (reply: StubReply) => void;
+    let resolveInstanceTwo!: (reply: StubReply) => void;
+    const instanceOne = new Promise<StubReply>((resolve) => {
+      resolveInstanceOne = resolve;
+    });
+    const instanceTwo = new Promise<StubReply>((resolve) => {
+      resolveInstanceTwo = resolve;
+    });
+    const base = handler({ body: detail() });
+    let revisionReads = 0;
+    const fetch = mockFetch((url, init) => {
+      const path = pathOf(url);
+      if (path === '/api/v1/projects/p1/requirements/DEMO-001')
+        return {
+          status: 200,
+          body: envelope(
+            detail({
+              tasks: [task(), task({ id: 'task-2', instanceId: 'inst-2' })],
+              counts: { tasks: 2, artifacts: 0, reviews: 0, changes: 0 },
+            }),
+          ),
+        };
+      if (path === '/api/v1/workflow-instances/inst-1') return instanceOne;
+      if (path === '/api/v1/workflow-instances/inst-2') return instanceTwo;
+      if (path === '/api/v1/workflow-definition-revisions/rev-1') {
+        revisionReads += 1;
+        return {
+          status: 200,
+          body: envelope({
+            id: 'rev-1',
+            projectId: 'p1',
+            workflowKey: 'standard',
+            revision: 1,
+            digest: 'd'.repeat(64),
+            definition,
+          }),
+        };
+      }
+      return base(url, init);
+    });
+
+    renderDetail('/requirements/DEMO-001?tab=tasks');
+    await waitFor(() =>
+      expect(
+        fetch.mock.calls.filter(([url]) =>
+          /workflow-instances\/(inst-1|inst-2)$/.test(pathOf(String(url))),
+        ),
+      ).toHaveLength(2),
+    );
+
+    await act(async () => {
+      resolveInstanceOne({
+        status: 200,
+        body: envelope({ id: 'inst-1', definitionRevisionId: 'rev-1' }),
+      });
+      resolveInstanceTwo({
+        status: 200,
+        body: envelope({ id: 'inst-2', definitionRevisionId: 'rev-1' }),
+      });
+    });
+    await waitFor(() => expect(revisionReads).toBe(1));
+  });
+
   it('按工件所属交付集显式展开代码证据状态，不预取也不把未关联投递写成验签失败', async () => {
     let reads = 0;
     const fallback = handler({

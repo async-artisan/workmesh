@@ -11,7 +11,7 @@ import { RequirementsService } from '../src/projects/requirements.service';
 const suite = evaluateSuiteTestDatabase().ok ? describe : describe.skip;
 
 suite('PostgreSQL requirement sequence', () => {
-  it('allocates distinct consecutive numbers to concurrent creates in one project', async () => {
+  it('allocates consecutive numbers and issues only one requirement per creation key', async () => {
     const target = verifiedTestDatabase();
     const db = new PrismaClient({ datasources: { db: { url: target.url } } });
     let userId: string | undefined;
@@ -77,9 +77,27 @@ suite('PostgreSQL requirement sequence', () => {
           select: { seq: true, code: true },
         }),
       ).toEqual([existing, ...expected]);
+
+      const operation = {
+        key: randomUUID(),
+        route: `/api/v1/projects/${projectId}/requirements`,
+        method: 'POST',
+      };
+      const intent = { title: 'Retryable requirement', description: 'Product intent' };
+      const first = await service.create(principal, projectId, intent, operation);
+      const retry = await service.create(principal, projectId, intent, operation);
+      expect(retry.id).toBe(first.id);
+      await expect(
+        service.create(principal, projectId, { ...intent, title: 'Different intent' }, operation),
+      ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await db.requirement.count({ where: { projectId } })).toBe(10);
+      expect(
+        await db.idempotentOperation.findFirst({ where: { projectId, key: operation.key } }),
+      ).toMatchObject({ resultRefs: { requirementId: first.id } });
     } finally {
       try {
         if (projectId) {
+          await db.idempotentOperation.deleteMany({ where: { projectId } });
           await db.requirement.deleteMany({ where: { projectId } });
           await db.projectMember.deleteMany({ where: { projectId } });
           await db.project.delete({ where: { id: projectId } });

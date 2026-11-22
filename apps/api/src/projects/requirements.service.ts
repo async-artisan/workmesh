@@ -1,7 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { V1_ERROR_CODES, WorkmeshError, type Principal } from '@workmesh/shared';
-import { workflowStepDisplayNameOf } from '@workmesh/shared';
+import { principalScopeKey, projectScopeKey, workflowStepDisplayNameOf } from '@workmesh/shared';
 import { V1AuthorizationService } from '../auth/v1-authorization';
+import { assertReplayable, requestDigestOf } from '../common/v1-idempotency';
+import { V1IdempotencyPrismaRepository } from '../common/v1-idempotency.prisma-repository';
 import { taskClaimEligibilityOf } from '../tasks/v1-task-eligibility';
 import type { RequirementDetailView } from './requirement-detail.view';
 import { buildRequirementTrustChain } from './requirement-trust-chain';
@@ -70,9 +72,23 @@ export class RequirementsService {
     };
   }
 
-  async create(principal: Principal, projectId: string, dto: CreateRequirementDto) {
+  async create(
+    principal: Principal,
+    projectId: string,
+    dto: CreateRequirementDto,
+    operation?: { key: string; method: string; route: string },
+  ) {
     await this.authorization.resolveProjectContext(principal, projectId, 'write');
     await this.authorization.requireScope(principal, projectId, 'requirement:propose');
+    const write = operation && {
+      ...operation,
+      projectScopeKey: projectScopeKey(projectId),
+      principalScopeKey: principalScopeKey(principal),
+      requestDigest: requestDigestOf({
+        ...operation,
+        body: { title: dto.title, description: dto.description ?? null },
+      }),
+    };
 
     return this.prisma.$transaction(
       async (tx) => {
@@ -94,6 +110,29 @@ export class RequirementsService {
             { projectId, archivedAt: project.archivedAt.toISOString() },
             409,
           );
+        if (write) {
+          const prior = await new V1IdempotencyPrismaRepository(this.prisma).findOperation(
+            write,
+            tx,
+          );
+          if (prior) {
+            assertReplayable(prior, { ...write, digest: write.requestDigest });
+            const { requirementId } = prior.resultRefs;
+            const existing =
+              typeof requirementId === 'string' &&
+              (await tx.requirement.findFirst({
+                where: { projectId, id: requirementId },
+              }));
+            if (!existing)
+              throw new WorkmeshError(
+                V1_ERROR_CODES.RESOURCE_NOT_FOUND,
+                'REQUIREMENT_NOT_FOUND',
+                undefined,
+                404,
+              );
+            return this.viewOf(existing);
+          }
+        }
         const max = await tx.requirement.aggregate({ where: { projectId }, _max: { seq: true } });
         const seq = (max._max.seq ?? 0) + 1;
         const row = await tx.requirement.create({
@@ -105,6 +144,15 @@ export class RequirementsService {
             description: dto.description ?? null,
           },
         });
+        if (write)
+          await tx.idempotentOperation.create({
+            data: {
+              ...write,
+              projectId,
+              resultRefs: { requirementId: row.id },
+              responseMetadata: {},
+            },
+          });
         return this.viewOf(row);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
@@ -368,7 +416,7 @@ export class RequirementsService {
                 { documentRevision: { document: { requirementId: row.id } } },
               ],
             },
-            orderBy: { createdAt: 'desc' },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: {
               id: true,
               kind: true,
@@ -522,24 +570,16 @@ export class RequirementsService {
             (artifactCountByTask.get(artifact.taskId) ?? 0) + 1,
           );
         }
-        const currentReviewByTask = new Map<string, (typeof reviews)[number]>();
-        for (const review of reviews) {
-          if (!review.taskId || currentReviewByTask.has(review.taskId)) continue;
-          const task = taskById.get(review.taskId);
-          if (
-            task &&
-            review.taskGeneration === task.generation &&
-            review.artifactSetId === task.currentArtifactSetId
-          ) {
-            currentReviewByTask.set(task.id, review);
-          }
-        }
+        const reviewsById = new Map(reviews.map((review) => [review.id, review]));
+        const reviewIdByTask = new Map(
+          trustChain.tasks.map((task) => [task.taskId, task.reviewId]),
+        );
         return {
           requirement: this.viewOf(row),
           /** 当前发布 PRD 的验收 key：流程实例必须把它们分配到具体任务。 */
           acceptanceKeys,
           tasks: tasks.map((task) => {
-            const review = currentReviewByTask.get(task.id);
+            const review = reviewsById.get(reviewIdByTask.get(task.id) ?? '');
             return {
               id: task.id,
               stepKey: task.stepKey,

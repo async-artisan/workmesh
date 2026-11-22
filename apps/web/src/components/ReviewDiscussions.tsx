@@ -228,6 +228,7 @@ export type ReviewDiscussionSummary = {
   reviewId: string;
   status: 'LOADING' | 'READY' | 'STALE' | 'ERROR';
   unresolvedCount: number | null;
+  refreshKey: number;
 };
 
 type ReviewDiscussionsProps = {
@@ -292,6 +293,7 @@ function ReviewDiscussionsView({
       reviewId,
       status: loading ? 'LOADING' : error ? (page ? 'STALE' : 'ERROR') : 'READY',
       unresolvedCount: loading ? null : (page?.unresolvedCount ?? null),
+      refreshKey: loading ? Math.max(0, sequence.current - 1) : sequence.current,
     }),
     [scopeKey, reviewId, loading, error, page],
   );

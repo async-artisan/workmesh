@@ -5,6 +5,8 @@ export * from './errors';
 export * from './protocol';
 export * from './quality';
 export * from './ci-result-report';
+export * from './prototype';
+export * from './clarification';
 export * from './repository-locator';
 export * from './strict-json';
 export * from './schemas';
@@ -72,4 +74,6 @@ export * from './requirement-trust-chain';
 
 export * from './code-evidence-diagnostics';
 export * from './workbench-attention';
+export * from './review-rework';
+export * from './project-blockers';
 export * from './verification-evidence';

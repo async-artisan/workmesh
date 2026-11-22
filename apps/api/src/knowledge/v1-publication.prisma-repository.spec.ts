@@ -114,6 +114,51 @@ describe('V1PublicationPrismaRepository revision reads', () => {
     expect(findMany).toHaveBeenCalledTimes(2);
   });
 
+  it('batch loads revision metadata once for multiple documents without reading bodyBytes', async () => {
+    const documents = [
+      {
+        id: 'document-1',
+        projectId: 'project-1',
+        knowledgeBaseId: 'kb-1',
+        currentPublishedRevisionId: null,
+      },
+      {
+        id: 'document-2',
+        projectId: 'project-1',
+        knowledgeBaseId: 'kb-1',
+        currentPublishedRevisionId: null,
+      },
+    ];
+    const rows = [
+      revisionRow({ documentId: 'document-1' }),
+      revisionRow({ id: 'revision-3', documentId: 'document-2' }),
+    ];
+    for (const row of rows) {
+      Object.defineProperty(row, 'bodyBytes', {
+        get() {
+          throw new Error('Batch history mapping must not read revision bytes');
+        },
+      });
+    }
+    const findMany = vi.fn().mockResolvedValue(rows);
+    const repository = new V1PublicationPrismaRepository({
+      documentRevision: { findMany },
+    } as unknown as PrismaService);
+
+    const result = await repository.listRevisionsForDocuments(documents);
+
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { documentId: { in: ['document-1', 'document-2'] } },
+        orderBy: [{ documentId: 'asc' }, { seq: 'desc' }],
+      }),
+    );
+    expect(result.get('document-1')?.map((item) => item.id)).toEqual(['revision-2']);
+    expect(result.get('document-2')?.map((item) => item.id)).toEqual(['revision-3']);
+    expect([...result.values()].flat().every((item) => !('bodyBytes' in item))).toBe(true);
+  });
+
   it('selects all history metadata without reading bodyBytes or truncating revisions', async () => {
     const document = { knowledgeBaseId: 'kb-1', currentPublishedRevisionId: 'revision-1' };
     const rows = [revisionRow(), revisionRow({ id: 'revision-1', seq: 1 })];

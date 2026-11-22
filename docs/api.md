@@ -60,7 +60,10 @@
 
 - `GET/PUT /api/v1/projects/:projectId/knowledge-bindings` — 列出或设置已发布知识的项目/角色绑定。写入仅允许当前项目 OWNER/ADMIN 的 HUMAN，提交 `{ expectedVersion, documentId, roleId?, required }` 与幂等键；文档及角色必须属于本项目，文档当前已发布且对操作者可读。版本为项目知识绑定版本；绑定不会授予知识库 READ，也不覆盖既有任务快照。
 - `GET /api/v1/projects/:projectId/requirements?q&phase&limit&cursor` — 在服务端对完整授权范围搜索标题、编号及描述并按阶段筛选，返回 `{ items, total, nextCursor, hasMore }`。游标绑定项目与筛选条件，变更条件应重新从首页查询；`total` 为筛选后的总数。
-- `GET /api/v1/projects/:projectId/requirements/:requirementId` — 只读需求详情，路径同时接受需求 UUID 与人类编号。除任务、交付、评审和变更外，返回 `trustChain: { scope, checkedAt, requirementGeneration, status, visibility, baselines, tasks, acceptance, gaps, timeline }`。`scope=FORMAL_FACT_CHAIN`，`status` 区分 `LINKED / GAPS / UNAVAILABLE`，`visibility` 区分完整与部分可见；`LINKED` 仅说明正式事实关联完整，不代表功能验证或新的批准。`baselines`、逐任务 `gapCodes` 和验收 key 映射解释当前代次缺口，`timeline` 按事实时间列出发布、撤回、交付、评审请求、决定、撤销与变更，分别保留来源、可确认的人类签字与 `CURRENT / HISTORICAL / WITHDRAWN / REVOKED / UNKNOWN` 适用状态。沿用 `requirement:read`，文档及修订另按当前读取权过滤并在聚合后复核；不可读资料不泄露定位，也不当作链路完整。旧平台没有此字段时客户端保留未提供诊断提示，不能视为空缺口。验收与限制见[信任链验证记录](testing/trust-chain-experience-validation-2026-11-10.md)。
+- `POST /api/v1/projects/:projectId/requirements` — 创建需求。可带 UUID 格式的 `Idempotency-Key`；同项目、同主体、同键同意图返回同一需求的当前视图，不再分配序号。相同键修改意图返回 `409 IDEMPOTENCY_CONFLICT`。需求与操作回执同事务提交；不带键的旧调用保留原创建行为。
+- `GET /api/v1/projects/:projectId/requirements/:requirementId` — 只读需求详情，路径同时接受需求 UUID 与人类编号。除任务、交付、评审和变更外，返回 `trustChain: { scope, checkedAt, subject, requirementGeneration, status, visibility, baselines, tasks, acceptance, gaps, timeline }`。`scope=FORMAL_FACT_CHAIN`，`status` 区分 `LINKED / GAPS / UNAVAILABLE`，`visibility` 区分完整与部分可见；`LINKED` 仅说明正式事实关联完整，不代表功能验证或新的批准。`baselines`、逐任务 `gapCodes` 和验收 key 映射解释当前代次缺口，`timeline` 按事实时间列出发布、撤回、交付、评审请求、决定、撤销与变更，分别保留来源、可确认的人类签字与 `CURRENT / HISTORICAL / WITHDRAWN / REVOKED / UNKNOWN` 适用状态。沿用 `requirement:read`，文档及修订另按当前读取权过滤并在聚合后复核；不可读资料不泄露定位，也不当作链路完整。旧平台没有信任链时客户端保留未提供诊断提示，不能视为空缺口。验收与限制见[信任链验证记录](testing/trust-chain-experience-validation-2026-11-10.md)。
+  - `subject` 返回 `{ requirementId, requirementGeneration, currentUnderstandingRevisionId, currentPrdRevisionId }`。仅当前可读且发布关系一致的基线返回修订 ID，否则返回 `null`；缺口仍由 `baselines` 解释。保留顶层 `requirementGeneration` 供旧客户端使用。
+  - `DELIVERY` 事件的 `delivery` 记录 `{ snapshotId, workflowDefinitionRevisionId, manifestDigest }`，配合 `artifactSetId` 和 `taskGeneration` 定位该次交付。任务摘要与交付事件只关联工件集、任务、代次、摘要及评审类型一致的评审。历史交付可回看原评审；缺少对应评审时不使用最新评审兜底。登记标识不构成验证或批准；旧平台可能不返回 `subject` 或 `delivery`。
 
 ### PRD 的 Agent-first 发布路径
 
@@ -113,7 +116,7 @@ PRD 的生产入口在本地 Product Agent。Web 负责读取候选、查看正�
 
 ## Product Agent 本地协议
 
-Product Agent 在本地与产品人员进行自然语言交互，WorkMesh 只持久化已声明的状态、版本、证据和候选，不代替 Agent 推理或 HUMAN 决策。产品工作分为两个模式：`BRAINSTORM` 负责扩大问题/方案空间，`REQUIREMENT` 负责收敛为可评审事实。第一阶段命令为：
+Product Agent 在本地与产品人员进行自然语言交互，WorkMesh 只持久化已声明的状态、版本、证据和候选，不代替 Agent 推理或 HUMAN 决策。`BRAINSTORM`（默认）只做本地探索，`REQUIREMENT` 收敛为可评审事实。选定方案后用 `product promote --request <id>`，也可直接用 `product start --mode REQUIREMENT`。
 
 ```text
 workmesh product start --title <title> --text <source>
@@ -124,9 +127,17 @@ workmesh product confirm --request <requestId>
 workmesh product draft --request <requestId>
 ```
 
-状态保存在工作区 `.workmesh/product/`，包含 `facts/goals/users/scope/businessRules/acceptance/assumptions/unknowns/questions/currentQuestionId/answerApplications/evidenceRefs`。每轮只回答 `currentQuestionId`；`answer` 会记录用户原话、时间和结构化落点。存在未解决问题或未知项时，`confirm` 和 `draft` 会拒绝。确认后的草稿通过现有 `candidate --kind PRD` 提交，并绑定已发布 Understanding revision；候选发布、批准、撤回仍只允许 HUMAN Web 会话。
+状态保存在工作区 `.workmesh/product/`；按 request 加锁并核对写入版本，失败不会用旧版本覆盖新状态。状态文件损坏与不存在分别报告。若进程中断遗留对应 `<requestId>.json.lock`，应先确认没有该 request 的 CLI 命令运行，再手工处理遗留锁，不能直接删除状态文件。
 
-当前本地协议不把问题塞进 ReviewRequest。正式跨 Agent 澄清、任务 BLOCKED/恢复、回答历史和引用校验列入 WP12，预计新增 Clarification / ClarificationResponse API。
+`update` 写入 `facts/goals/users/scope/businessRules/acceptance/assumptions/unknowns/questions/evidenceRefs`，可选传入 `prdReview`，这里的 JSON 不允许重复字段。省略的字段保留。已有待答问题只能从队尾追加，不能通过更新删改或重排；`dependsOn` 只引用已答复或排在前面的题。`currentQuestionId / answerApplications / confirmedAt` 由 CLI 维护。`answer` 只接受当前题，保存原话、时间和声明的落点，不自动推断或代改正文；相同答复与落点重试不增加历史。`evidenceRefs` 是来源声明，保存前校验结构，不核验其外部可读性或真实性。
+
+仍有问题或未知项时不能确认和出稿。实际修改理解会使旧确认与当前草稿引用失效，旧草稿文件保留。默认草稿名含已确认的版本；相同内容可重试，路径已有不同内容时不会覆盖。确认后的草稿仍走 `candidate --kind PRD` 并绑定已发布 Understanding revision；本地确认不等于正式发布或批准。
+
+配置 [`prdReview`](../spec/artifacts/prd.schema.md#从本地理解稿生成待评审-prd) 时，`confirm` 和 `draft` 还会校验场景、风险和验收引用。`product draft --json` 返回 `data.file` 与同一版本的 `data.acceptance`；后者可保存为 JSON 数组，给 `candidate --acceptance @acceptance.json` 使用。没有配置时仍生成普通草稿，不新增服务器门禁。
+
+正式需求创建前先保存原 request 与幂等操作。`start --mode REQUIREMENT` 或 `promote` 结果不确定时，先 `product resume` 或按回执提示核对，不另建 request。用原 `--request` 重试同一命令；若显式指定了 `--operation`，继续使用原值。已关联时重放不再发起创建，也不重置本地内容。CLI 和 API 需配套升级；如果首次请求发往不支持需求创建幂等的旧 API，不能用重放判定是否已创建，须先人工核对平台记录。
+
+本地问题队列不写入 ReviewRequest，也不会自动创建服务端问题。需要留下跨 Agent 可追溯的提问与 HUMAN 答复时，使用[任务澄清](#任务澄清)。
 
 ## 本地规格与交付质量检查
 
@@ -159,6 +170,7 @@ workmesh product draft --request <requestId>
 - `POST /api/v1/review-requests` — 创建评审请求；只接受 `{ subject: { kind: 'DOCUMENT_REVISION' | 'TASK_ARTIFACT_SET', id }, expectedVersion, taskId? }`，kind、审批槽位与 subject 摘要全部服务端派生。同一 subject 已有 `OPEN` 请求时返回既有请求，需幂等键。
 - `GET /api/v1/projects/:projectId/review-requests?assignedToMe&status&limit&cursor` — 项目评审待办分页；按主体可见范围、指派/业务角色与状态过滤。
 - `GET /api/v1/review-requests/:reviewId` — 读取评审请求、槽位与已作决定。
+- `GET /api/v1/review-requests/:reviewId/discussions/rework-context` — HUMAN 只读上一交付轮的正式返修决定、明确关联本轮的回复、未解决问题数及工件摘要差异。必须是同一任务的相邻交付轮，不按任务代次相差一推断；上一轮不是正式退回时返回 `null`。验收条款只比较各轮快照绑定且有权读的确切 PRD 修订；不能比较返回 `acceptanceChanges: null`，不是无变化。不返回或继承上一轮批准。
 - `GET/POST /api/v1/review-requests/:reviewId/discussions` — 分页读取或提出逐项评审问题；创建正文为 `{ title, body }`。同一任务/文档的后续评审可显示此前轮次未解决的问题，来源保持原评审及实际文档修订/工件集。响应提供每项当前主体的 `canReply/canManage` 与分页游标。
 - `GET/POST /api/v1/review-requests/:reviewId/discussions/:discussionId/entries` — 分页读取或追加回应；写入为 `{ kind: 'REPLY' | 'RESOLVED' | 'REOPENED', expectedVersion, body, addressedInReviewId? }`，需幂等键。`expectedVersion` 绑定问题版本；可选关联必须是真实的同任务/文档后续交付评审。解决/重开仅限人类问题作者或来源评审准确指定的审批人/有效业务角色，管理员不能绕过，Agent 可提问和回应。问题状态与人工决定、评审版本及发布状态相互独立。
 - `POST /api/v1/review-requests/:reviewId/decisions` — 提交 `APPROVE` / `CHANGES_REQUESTED` / `REJECT`；仅当前槽位资格的 HUMAN，携带父请求 `expectedVersion`、一次性票据与幂等键。`CHANGES_REQUESTED` 与 `REJECT` 必须提供非空 `comment`，让本地 Agent 能据此生成下一版；`APPROVE` 的说明可选。全部槽位批准时在同一事务完成发布或任务验收效应。
@@ -176,6 +188,8 @@ workmesh product draft --request <requestId>
   支持条件请求（RFC 7232）：响应带弱验证器 `ETag` 与 `Cache-Control: private, no-cache`；请求携带 `If-None-Match` 命中时返回 `304` 且不带正文（仍带 `X-Request-Id`）。验证器只由响应载荷派生，与 `meta.requestId` 无关，所以轮询方可以放心用它判断「就绪集是否变了」。这是给固定间隔轮询的 Agent 用的：命中 304 时省掉正文传输与解析；服务端仍会执行查询，只是不重复下发相同结果——查询本身的开销由 `Task_ready_queue_idx` / `Task_ready_role_idx` / `Task_ready_responsible_idx` 覆盖过滤与排序。
 
 - `POST /api/v1/tasks/:taskId/artifact-sets`、`GET /api/v1/artifact-sets/:id` — 交付并读取工件集（只接受真实字节或完整代码引用，交付时复核基线）。
+
+要求原型的步骤沿用工件集接口，提交 `DESIGN / HOSTED / application/vnd.workmesh.prototype+json`。服务端核对包内 HTML 字节、当前快照及已发布 PRD；`GET` 在有 PRD 读取权时返回 `prototype`，含工件 ID、快照 ID、PRD 修订与 SHA-256、原型 SHA-256 与长度，以及 `CURRENT / HISTORICAL`。`prdAcceptance` 只返回原型绑定且有发布记录的修订的验收条款，不随当前 PRD 换版，不返回正文；条款无法核对时为 `null`。`prototype: null` 表示无法核对原型绑定或无权限；未用原型的工件集不包含该字段。它不表示已批准。契约与完整操作见 [原型交付与验收](../spec/artifacts/prototype.md)。
 
 认领和交付响应额外返回 `committedState: { taskVersion, taskGeneration } | null`，表示该操作提交时的准确任务版本与代次。幂等重放只从原操作 `resultRefs` 恢复这两个值，旧收据未保存时返回 `null`；响应中的 `task` 可能已是当前读模型，不能用其版本替代原操作结果。交付还返回已自动创建的 `reviewRequestId`。CLI 的 `executionId` 是本机原认领操作编号，自动携带准确认领、快照、版本与代次；它不新增服务端会话或授权路径。未知结果核对、旧收据限制与显式参数入口见 [CLI 执行状态与恢复](cli-execution-state.md)。
 
@@ -206,7 +220,37 @@ workmesh product draft --request <requestId>
   - `scope=EVENT_TASKS` 来自事件记录的 taskIds；已接受变更请求没有 taskIds 时，`CURRENT_ACCEPTANCE_SCOPE` 按当前需求与验收 key 匹配，明确不代表历史时刻已使任务失效；无法判定时为 `UNKNOWN`。`eventBaseline=SUPERSEDED` 表示事件基线已有后续更新。当前状态会区分无快照、快照跨代、正在评审、已完成、阻塞、暂停、取消、退役、角色失效与项目归档，不由 ACK 推断已处理。
   - `workmesh changes` 在人类可读输出中显示同一任务诊断、输入检查命令及 Web 深链；`--json` 保留服务端结构与分页。旧平台缺少 guidance 时明确提示未提供诊断。知悉仍只确认收到通知，不批准需求、恢复认领或完成调整。
 
+## 任务澄清
+
+| 入口（`/api/v1/tasks/:taskId/clarifications` 下） | 契约                                                                                                                                                                                                           |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET ?cursor=`                                    | 返回任务当前 `version / generation / workStatus`、`canRespond`、问题（含最近答复和原代次）及 `nextCursor`。                                                                                                    |
+| `POST`                                            | 当前认领所用的 Agent 凭据须有 `clarification:write`。提交 `claimId / expectedTaskVersion / expectedTaskGeneration / question / blocksTask`，可附当前认领的 `snapshotId` 或同流程的直接前置 `dependsOnTaskId`。 |
+| `GET /:clarificationId/responses?beforeVersion=`  | 按版本倒序读取追加式答复，使用 `nextBeforeVersion` 续页。                                                                                                                                                      |
+| `POST /:clarificationId/responses`                | 仅项目 OWNER/ADMIN 的 HUMAN Web 会话可写，按登录态和 CSRF 校验。提交 `expectedVersion / expectedTaskVersion / decision / body`；`decision` 为 `CONFIRM` 或 `DEFER`。                                           |
+
+两个写入口都要求 `Idempotency-Key`。问题和答复去首尾空白后不得为空，最多 4000 字符。读取限项目 OWNER/ADMIN 或当前任务责任人，Agent 还须匹配任务角色并持有 `task:read`。旧代次的历史可在权限范围内读取，不能答复或用于恢复新代次。
+
+阻塞提问只在 `ACTIVE` → `BLOCKED` 时登记其阻塞来源；不会接管原有阻塞或释放认领。延期保持阻塞，确认不覆盖旧答复。只有仍归澄清所有的阻塞，在同代次、当前基线与引用快照有效、所有阻塞问题均已确认、直接前置均为 `DONE/ACTIVE` 时才自动恢复。对要求 `PUBLISHED_PRD` 的步骤，理解与 PRD 必须仍是当前发布版本，且 PRD 以当前理解为依据。写响应的 `restoration` 说明是否恢复及未恢复原因；这不是交付批准。
+
+如果答复已确认、但前置尚未就绪，前置恢复后可由当前认领主体用 `POST /api/v1/tasks/:taskId/work-status` 请求 `ACTIVE`，服务端重新检查同一组条件；没有后台自动重检，重放答复也不会重检。基线换代走现有发布与任务重开，不能用旧答复或工作状态接口跳过校验。任务非 `ACTIVE` 时不接受新工件交付。
+
+CLI 提问默认阻塞，可用 `--non-blocking` 只提问。读写示例：
+
+```text
+workmesh clarification ask --task <id> --claim <id> --expected-version <n> --expected-generation <n> --question <问题及解除条件>
+workmesh clarification list --task <id>
+workmesh clarification responses --task <id> --clarification <id>
+```
+
+受权 HUMAN 在需求详情展开任务的「任务澄清」答复；没有 CLI 答复命令。
+
+读取澄清列表也可提供 `?focus=<clarificationId>`，只返回该任务下的指定问题，不能和分页 `cursor` 同用；沿用任务澄清读取权限，非本任务的问题返回 404。
+
 ## 工作台依赖影响
+
+- `GET /api/v1/workbench?projectId` — 工作台新增 `followups`，把当前代次待答复的澄清、本人返修以及本人交付后等待评审分开；`actionable` 区分本人能做和等待他人。澄清不扩大原答复权限；返修读取最新上一交付轮决定，领取仍按正式条件复核。`TASK_FOLLOWUPS` 记录读取范围；按项目最多展示 50 项，未读完不视为全量。
+- `GET /api/v1/workbench/projects/:projectId/blockers?cursor` — OWNER/ADMIN 的项目阻塞视图，逐批读取非退役流程下阻塞、暂停和待评审任务。原因、责任和下游关系来自现有记录；`since: null` 表示没有可靠的等待起点，`downstream: null` 表示依赖未核实。待评审槽位只展示已知人员/角色，不更改正式审批权。`nextCursor` 用于继续读取，视图不包含正常的前置等待。
 
 工作台的评审、变更和可开工任务额外返回 `blocking` 与 `dependencyImpact`。`blocking` 是完整相关流程图中去重后的未完成下游数；变更/基线事项还包含直接关联任务，不能称为关键路径或承诺全部解锁。读取不受当前工作台 50 条显示页限制；图不完整、成环、读取失败或权限撤回时返回 `null` 与 `status=UNAVAILABLE`，不会用零隐藏未知。
 

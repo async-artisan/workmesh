@@ -172,12 +172,25 @@ describe('requirement formal fact chain', () => {
       scope: 'FORMAL_FACT_CHAIN',
       status: 'LINKED',
       gaps: [],
+      subject: {
+        requirementId: 'req',
+        requirementGeneration: 3,
+        currentUnderstandingRevisionId: 'rev-UNDERSTANDING',
+        currentPrdRevisionId: 'rev-PRD',
+      },
       acceptance: [{ key: 'A1', taskIds: ['task'], acceptedTaskIds: ['task'] }],
     });
     expect(result.timeline.find((event) => event.kind === 'DELIVERY')).toMatchObject({
       source: 'AGENT_SUBMITTED',
       taskGeneration: 4,
       requirementGeneration: 3,
+      artifactSetId: 'set',
+      reviewId: 'acceptance',
+      delivery: {
+        snapshotId: 'snapshot',
+        workflowDefinitionRevisionId: 'workflow',
+        manifestDigest: 'set-digest',
+      },
     });
     expect(
       result.timeline.find((event) => event.id === 'decision:acceptance-decision'),
@@ -197,6 +210,12 @@ describe('requirement formal fact chain', () => {
     expect(
       result.timeline.find((event) => event.id === 'decision:acceptance-decision')?.applicability,
     ).toBe('HISTORICAL');
+    expect(result.timeline.find((event) => event.kind === 'DELIVERY')).toMatchObject({
+      applicability: 'HISTORICAL',
+      taskGeneration: 4,
+      reviewId: 'acceptance',
+      delivery: { manifestDigest: 'set-digest' },
+    });
   });
   it('matches release tasks to release acceptance instead of ordinary task acceptance', () => {
     const data = fixture();
@@ -254,6 +273,17 @@ describe('requirement formal fact chain', () => {
     expect(unavailable.tasks[0]).toMatchObject({ state: 'PENDING', baselineRelation: 'UNKNOWN' });
     expect(unavailable.tasks[0].gapCodes).toContain('SNAPSHOT_UNVERIFIABLE');
   });
+  it('does not promote inconsistent baseline or unrelated snapshot metadata into the subject', () => {
+    const data = fixture();
+    data.documents[1].currentPublishedRevisionId = null;
+    data.snapshots[0].taskGeneration++;
+    const result = read(data);
+    expect(result.baselines[1].state).toBe('INCONSISTENT');
+    expect(result.subject?.currentPrdRevisionId).toBeNull();
+    expect(result.timeline.find((event) => event.kind === 'DELIVERY')).not.toHaveProperty(
+      'requirementGeneration',
+    );
+  });
   it('shows withdrawal and revocation as durable facts without inventing a withdrawal signer', () => {
     const data = fixture();
     data.requirement.currentPrdRevisionId = null;
@@ -309,6 +339,10 @@ describe('requirement formal fact chain', () => {
       'review:acceptance': 'UNKNOWN',
       'decision:acceptance-decision': 'UNKNOWN',
     });
+    expect(read(data).tasks[0].reviewId).toBeNull();
+    expect(read(data).timeline.find((event) => event.kind === 'DELIVERY')).not.toHaveProperty(
+      'reviewId',
+    );
     data.reviews[2].subjectDigest = 'set-digest';
     data.reviews[2].decisions[0].subjectDigest = 'old-digest';
     expect(events()).toMatchObject({
@@ -506,6 +540,7 @@ describe('requirement formal fact chain', () => {
     const result = buildRequirementTrustChain(data, new Set(['doc-UNDERSTANDING']), at);
     expect(result).toMatchObject({ visibility: 'PARTIAL', status: 'UNAVAILABLE' });
     expect(result.baselines[1]).toEqual({ kind: 'PRD', state: 'UNAVAILABLE' });
+    expect(result.subject?.currentPrdRevisionId).toBeNull();
     expect(JSON.stringify(result)).not.toContain('rev-PRD');
     expect(JSON.stringify(result)).not.toContain('review-PRD');
   });

@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import type { QualityBundle, QualityBundleV11 } from '@workmesh/shared';
+import { PROTOTYPE_MEDIA_TYPE, type QualityBundle, type QualityBundleV11 } from '@workmesh/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
 import {
@@ -358,13 +358,16 @@ describe('AcceptanceEvidenceMatrix', () => {
     );
   });
 
-  it('没有可识别质量包时不增加请求，已确认的验收缺失保留为缺失', () => {
-    const read = vi.spyOn(artifactApi, 'content');
+  it('原型包不是质量报告，不请求原型正文，未覆盖的验收仍为缺失', () => {
+    const read = vi.spyOn(artifactApi, 'content').mockResolvedValue(content());
     const summary = vi.fn<(value: ReviewEvidenceSummary) => void>();
     render(
       <AcceptanceEvidenceMatrix
         {...props}
-        artifactSet={{ ...artifactSet, artifacts: [] }}
+        artifactSet={{
+          ...artifactSet,
+          artifacts: [{ ...artifact, kind: 'DESIGN', mediaType: PROTOTYPE_MEDIA_TYPE }],
+        }}
         scopeKey="no-quality"
         onSummaryChange={summary}
       />,

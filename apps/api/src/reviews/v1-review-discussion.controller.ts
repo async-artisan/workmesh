@@ -58,6 +58,11 @@ export class V1ReviewDiscussionController {
     return this.discussions.list(principalOf(request), reviewId, query.cursor);
   }
 
+  @Get('rework-context')
+  reworkContext(@Req() request: V1Request, @Param('reviewId', ParseUUIDPipe) reviewId: string) {
+    return this.discussions.reworkContext(principalOf(request), reviewId);
+  }
+
   @Get(':discussionId/entries')
   entries(
     @Req() request: V1Request,

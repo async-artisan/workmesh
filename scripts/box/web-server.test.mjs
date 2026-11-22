@@ -16,7 +16,11 @@ function get(port, pathname) {
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
       response.on('end', () =>
-        resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString('utf8') }),
+        resolve({
+          status: response.statusCode,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }),
       );
     });
     req.on('error', reject);
@@ -45,6 +49,8 @@ test('web server rejects malformed encoding and traversal, then remains healthy'
     writeFile(join(root, 'index.html'), '<main>WorkMesh home</main>'),
     writeFile(join(staticSibling, 'secret.txt'), 'static secret'),
     writeFile(join(downloads, 'index.html'), '<main>Downloads</main>'),
+    writeFile(join(downloads, 'bad\r\nX: injected.txt'), 'download payload'),
+    writeFile(join(downloads, '报价 "final".zip'), 'unicode download payload'),
     writeFile(join(downloadSibling, 'secret.zip'), 'download secret'),
   ]);
   const port = await freePort();
@@ -98,6 +104,29 @@ test('web server rejects malformed encoding and traversal, then remains healthy'
     404,
     'download traversal into a sibling directory must be blocked',
   );
+  const unsafeDownload = await get(
+    port,
+    `/download/${encodeURIComponent('bad\r\nX: injected.txt')}`,
+  );
+  assert.equal(unsafeDownload.status, 200, 'unsafe filenames should still download safely');
+  assert.equal(unsafeDownload.body, 'download payload');
+  assert.match(
+    unsafeDownload.headers['content-disposition'],
+    /^attachment; filename="bad__X: injected\.txt";/,
+  );
+  assert.match(
+    unsafeDownload.headers['content-disposition'],
+    /filename\*=UTF-8''bad%0D%0AX%3A%20injected\.txt/,
+  );
+
+  const unicodeDownload = await get(port, `/download/${encodeURIComponent('报价 "final".zip')}`);
+  assert.equal(unicodeDownload.body, 'unicode download payload');
+  assert.match(
+    unicodeDownload.headers['content-disposition'],
+    /filename\*=UTF-8''%E6%8A%A5%E4%BB%B7%20%22final%22.zip/,
+  );
+  assert.doesNotMatch(unicodeDownload.headers['content-disposition'], /[\r\n]/);
+
   const stillHealthy = await get(port, '/');
   assert.equal(
     stillHealthy.status,
